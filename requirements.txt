@@ -1,4 +1,12 @@
+# Agent 1 (product_agent.py)
 langchain
 langchain-openai
-python-dotenv
 pydantic
+# Agent 2 (qualification_agent.py, scoring.py)
+sentence-transformers
+tenacity
+numpy
+openai
+# shared
+python-dotenv
+pytest

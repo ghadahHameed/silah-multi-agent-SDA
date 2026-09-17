@@ -1,158 +1,73 @@
-# Agent 1 — Prospect Discovery Agent
+# SILAH — Agent 1 → Agent 2 → Agent 3 pipeline
 
-Agent 1 is the first stage of the SILAH multi-agent workflow.
+This branch holds both agents' code side by side plus the orchestration layer that
+connects them. Each agent is documented in its own file:
 
-It collects the user's product information, sender information, and optional search preferences, then converts the product description into a structured prospect profile for Agent 2.
+- [README_agent1.md](README_agent1.md) — Agent 1, Prospect Discovery (`product_agent.py`)
+- [README_agent2.md](README_agent2.md) — Agent 2, Qualification & Prioritization (`qualification_agent.py`, `scoring.py`)
 
-Agent 1 does **not** search, score, or rank companies.
+## Pipeline
 
-## Pipeline position
+```
+user input (product + sender + search preferences)
+        ↓
+Agent 1  product_agent.analyze_product        -> Agent1Output
+        ↓  orchestrator.adapt_agent1_output   (the ONLY place Agent 1's schema is reshaped)
+Agent 2  qualification_agent.qualify_prospects -> ranked companies
+        ↓  orchestrator.assemble_result        (adds sender_info + product back in)
+Agent 3  handoff dict (companies + product + sender_info)
+```
 
-```text
-User Input
-    ↓
-Agent 1: Prospect Discovery   ← this component
-    ↓
-ICP Industries + Buyer Profile
-+ Sender Info + Search Preferences
-    ↓
-Agent 2: Qualification & Prioritization
-    ↓
-Agent 3: Outreach & Next Action
-Input
+Entry point: `orchestrator.run_pipeline(...)` takes exactly Agent 1's inputs and returns the
+Agent 3 handoff. `python demo_pipeline_run.py` runs the sample cyber-training product
+end to end and prints the funnel, the shortlist and the pass-through checks.
 
-Agent 1 receives:
+## Orchestration rules
 
-product_name
-product_description
-sender_name
-sender_company_name
-sender_email
-sender_phone
-preferred_city — optional
-requested_company_count — optional, default 5
+1. **Agent 2 infers its own target industries.** `adapt_agent1_output` deliberately does not
+   forward Agent 1's `icp_industries`. Agent 2's Step 0 (`scoring._resolve_icp` →
+   `_infer_icp_strict`) runs on the raw product description exactly as it does when Agent 2 is
+   used alone. Agent 1's list is still kept on the result under `agent1_output` for anyone who
+   needs it; it just never reaches Agent 2's industry gate. (With Agent 1's broader list pinned
+   the gate passed ~480/500 companies and the shortlist became the largest banks by revenue.)
+2. **Clarification short-circuit.** If Agent 1 returns `status == "needs_clarification"` the
+   pipeline stops there: the result carries Agent 1's `clarification_question` and
+   `qualify_prospects` is never called. Agent 2 runs only when Agent 1's status is `"ready"`.
+   Agent 2's own `needs_clarification` is surfaced the same way (`stopped_at == "agent2"`).
+3. **`sender_info` is an opaque pass-through.** It has no home in Agent 2's parameters and is
+   not forced into one: the orchestrator copies it from Agent 1's output straight onto the final
+   result, untouched, for Agent 3.
 
-Only the product name and description are analyzed by the LLM.
+Field mapping (`adapt_agent1_output`):
 
-Sender information and search preferences are passed through unchanged.
+| Agent 1 (`Agent1Output`)                      | Agent 2 (`qualify_prospects`) |
+|-----------------------------------------------|-------------------------------|
+| *(not in the output; the raw input text)*     | `icp_description`             |
+| `search_preferences.preferred_city`           | `target_location`             |
+| `search_preferences.requested_company_count`  | `top_n`, clamped to 1–5       |
+| `buyer_profile`                               | `buyer_profile` (as-is)       |
+| `icp_industries`                              | **not passed** (rule 1)       |
+| `sender_info`, `status`, `clarification_question` | not passed (carried by the orchestrator) |
 
-Prospect understanding
+## Configuration
 
-Agent 1 uses one LLM call per run to generate:
+One `.env` in the project root, read by both agents (see `.env.example`):
 
-icp_industries
-buyer_profile
-ICP industries
+```
+SILAH_OPENAI_API_KEY=sk-...      # required by both agents
+OPENAI_MODEL=gpt-5.6-luna        # Agent 1 reads this; Agent 2 uses scoring_config.OPENAI_MODEL (same value)
+# OPENAI_BASE_URL=               # optional custom endpoint (the OpenAI SDK's own variable name)
+```
 
-The industries are selected only from the fixed taxonomy used by the SILAH company dataset.
+`OPENAI_MODEL` here must match `scoring_config.OPENAI_MODEL`; the orchestrator logs a warning
+at import if they differ.
 
-This prevents the model from generating industry labels that do not exist in the dataset.
+## Run
 
-Example:
-
-"icp_industries": [
-  "Cybersecurity",
-  "Information Technology",
-  "Software"
-]
-Buyer profile
-
-The buyer profile describes the type of company most likely to benefit from the product.
-
-Example:
-
-Organizations that operate digital systems and need recurring
-employee cybersecurity awareness and phishing-prevention training.
-
-Agent 2 uses this profile when comparing the product need with company descriptions.
-
-Clarification
-
-If the product description is too vague to identify suitable industries, Agent 1 does not guess.
-
-It returns:
-
-{
-  "status": "needs_clarification",
-  "icp_industries": [],
-  "buyer_profile": "",
-  "clarification_question": "What business problem does this product solve?"
-}
-Output
-
-Example successful output:
-
-{
-  "status": "ready",
-  "icp_industries": [
-    "Cybersecurity",
-    "Information Technology"
-  ],
-  "buyer_profile": "Organizations that operate digital systems and need employee cybersecurity training.",
-  "sender_info": {
-    "name": "Aseel Alsaad",
-    "company_name": "Example Company",
-    "email": "aseel@example.com",
-    "phone": "+966500000000"
-  },
-  "search_preferences": {
-    "preferred_city": "Riyadh",
-    "requested_company_count": 5
-  },
-  "clarification_question": null
-}
-Handoff to Agent 2
-
-Agent 1 passes:
-
-icp_industries
-buyer_profile
-sender_info
-search_preferences
-
-Agent 2 then handles company filtering, scoring, and ranking.
-
-Files
-File	Responsibility
-product_agent.py	Agent 1 logic, models, prompt, and structured output
-test_agent.py	Agent 1 test cases
-requirements.txt	Python dependencies
-.gitignore	Excludes local environment files and API keys
-Usage
-from product_agent import analyze_product
-
-result = analyze_product(
-    product_name="Cybersecurity Awareness Platform",
-    product_description="A B2B platform that trains employees on cybersecurity awareness and phishing risks.",
-    sender_name="Aseel Alsaad",
-    sender_company_name="Example Company",
-    sender_email="aseel@example.com",
-    sender_phone="+966500000000",
-    preferred_city="Riyadh",
-    requested_company_count=5
-)
-
-print(result.model_dump_json(indent=2))
-Testing
-
-Run:
-
-python test_agent.py
-
-The tests verify that:
-
-different products generate different prospect profiles
-industries stay within the dataset taxonomy
-vague descriptions trigger clarification
-sender information and search preferences are preserved
-Scope
-
-Agent 1 handles:
-
-Product Understanding
-→ ICP Industries
-→ Buyer Profile
-
-Agent 2 handles company qualification and ranking.
-
-Agent 3 handles contacts and outreach.
+```bash
+pip install -r requirements.txt
+pytest test_orchestrator.py test_agent2_scoring.py -q   # offline, no key needed
+python demo_pipeline_run.py                              # live end-to-end (~22 API calls)
+python test_agent.py                                     # Agent 1's own live checks
+python demo_agent2_run.py                                # Agent 2 alone, interactive
+```
