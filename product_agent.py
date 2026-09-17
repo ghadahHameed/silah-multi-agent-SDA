@@ -107,12 +107,40 @@ class Agent1Output(BaseModel):
     clarification_question: str | None = None
 
 
-model = ChatOpenAI(
-    model=os.getenv("LLM_MODEL"),
-    api_key=os.getenv("LLM_API_KEY"),
-    base_url=os.getenv("LLM_BASE_URL") or None,
-    temperature=0
-).with_structured_output(ProspectAnalysis)
+# Shared configuration -- the same variable names Agent 2 reads, so one .env
+# serves the whole pipeline (see .env.example):
+#   SILAH_OPENAI_API_KEY  required. Project-scoped name, deliberately not the
+#                         global OPENAI_API_KEY, so it cannot collide with it.
+#   OPENAI_MODEL          optional; defaults to Agent 2's model
+#                         (scoring_config.OPENAI_MODEL) so both agents agree.
+#   OPENAI_BASE_URL       optional custom endpoint (the OpenAI SDK's own name;
+#                         Agent 2's client honours it implicitly).
+DEFAULT_OPENAI_MODEL = "gpt-5.6-luna"
+
+_model_cache: dict = {}
+
+
+def _get_model():
+    """Build the structured-output model once, on first use.
+
+    Built lazily rather than at import so this module (and anything that
+    imports it, such as the orchestrator's offline tests) loads without
+    credentials; the key is only needed when analyze_product actually runs.
+    """
+    if "model" not in _model_cache:
+        api_key = os.getenv("SILAH_OPENAI_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError(
+                "SILAH_OPENAI_API_KEY is not set; Agent 1 cannot call the model. "
+                "Export it or add it to .env in the project root."
+            )
+        _model_cache["model"] = ChatOpenAI(
+            model=os.getenv("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL,
+            api_key=api_key,
+            base_url=os.getenv("OPENAI_BASE_URL") or None,
+            temperature=0
+        ).with_structured_output(ProspectAnalysis)
+    return _model_cache["model"]
 
 
 def analyze_product(
@@ -187,7 +215,7 @@ If the description is clear enough:
 - set clarification_question to null
 """
 
-    analysis = model.invoke(prompt)
+    analysis = _get_model().invoke(prompt)
 
     sender_info = SenderInfo(
         name=sender_name,

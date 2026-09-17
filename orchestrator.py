@@ -1,0 +1,211 @@
+"""SILAH orchestration layer: Agent 1 -> Agent 2 -> Agent 3 handoff.
+
+The one place where Agent 1's output schema is translated into Agent 2's
+parameters and where the two results are combined for Agent 3. Neither
+agent imports the other; both stay usable on their own.
+
+Three rules live here (README.md has the longer version):
+
+1. Agent 2 infers its own target industries. ``adapt_agent1_output`` never
+   forwards Agent 1's ``icp_industries``; Agent 2's Step 0
+   (``scoring._resolve_icp`` -> ``_infer_icp_strict``) runs on the raw
+   product description exactly as it does when Agent 2 runs alone. Agent 1's
+   list is far broader for the same text (19 vs ~4 industries) and, pinned,
+   it turned the industry gate into a pass-through: ~480/500 companies got
+   through and the shortlist became the largest banks by revenue.
+2. Clarification short-circuit. If Agent 1 returns ``needs_clarification``
+   the pipeline stops there with Agent 1's question; ``qualify_prospects``
+   is never called. Agent 2 runs only on ``status == "ready"``.
+3. ``sender_info`` is an opaque pass-through: copied from Agent 1's output
+   onto the final result, never inspected, never handed to Agent 2.
+
+Run directly:  ``python demo_pipeline_run.py``
+"""
+
+import logging
+import os
+from typing import Optional
+
+from dotenv import load_dotenv
+
+from product_agent import Agent1Output, analyze_product
+from qualification_agent import DEFAULT_LOG_PATH, DEFAULT_PROSPECTS_CSV, qualify_prospects
+from scoring_config import OPENAI_MODEL as AGENT2_MODEL
+
+load_dotenv()
+
+logger = logging.getLogger("silah.orchestrator")
+
+STATUS_READY = "ready"
+STATUS_NEEDS_CLARIFICATION = "needs_clarification"
+
+# How many of Agent 2's scored companies go to Agent 3: the same 1-5 band the
+# Agent 2 demo enforces at its prompt. Agent 1 accepts any count >= 1, so the
+# adapter clamps instead of rejecting.
+TOP_N_MIN = 1
+TOP_N_MAX = 5
+
+AGENT1_STOP_REASON = (
+    "Agent 1 could not identify target industries from the product description; "
+    "Agent 2 was not called."
+)
+
+
+def _warn_if_models_differ() -> None:
+    """Both agents should call the same model.
+
+    Agent 1 reads ``OPENAI_MODEL`` from the shared .env; Agent 2 keeps its
+    model in ``scoring_config``. Flag a drift once, at import.
+    """
+    configured = os.getenv("OPENAI_MODEL", "").strip()
+    if configured and configured != AGENT2_MODEL:
+        logger.warning(
+            "OPENAI_MODEL=%r in the environment (Agent 1) but scoring_config.OPENAI_MODEL=%r "
+            "(Agent 2): the two agents will call different models",
+            configured,
+            AGENT2_MODEL,
+        )
+
+
+_warn_if_models_differ()
+
+
+def adapt_agent1_output(agent1_output: Agent1Output, original_product_text: str) -> dict:
+    """Maps Agent 1's schema to Agent 2's qualify_prospects() parameters.
+
+    Returns keyword arguments for ``qualify_prospects``. Run settings
+    (``csv_path``, ``log_path``, ``verbose``) are not Agent 1's to decide,
+    so the caller adds them.
+
+    ``original_product_text`` is the product description the user typed:
+    Agent 1's output does not carry it, and Agent 2 requires it (Step 0
+    input, the Stage 2 prompt and its cache key).
+    """
+    prefs = agent1_output.search_preferences
+    return {
+        "icp_description": original_product_text,
+        "target_location": prefs.preferred_city,
+        "top_n": min(max(prefs.requested_company_count, TOP_N_MIN), TOP_N_MAX),
+        # Passed through as-is. Agent 2 accepts a provided profile without
+        # restyling it (Agent 1 writes two sentences; Agent 2's own is one).
+        "buyer_profile": agent1_output.buyer_profile,
+        # icp_industries: deliberately NOT taken from agent1_output. Leaving
+        # it out makes qualify_prospects run its own Step 0 inference on
+        # icp_description, the same as when Agent 2 is used alone (rule 1).
+    }
+
+
+def _final_result(
+    agent1_output: Agent1Output,
+    product: dict,
+    *,
+    status: str,
+    stopped_at: Optional[str],
+    clarification_question: Optional[str],
+    reason: Optional[str],
+    agent2_result: Optional[dict],
+) -> dict:
+    """The Agent 3 handoff. Same keys whether the run completed or stopped early."""
+    agent2 = agent2_result or {}
+    return {
+        "status": status,
+        # None when Agent 2 ran to completion; "agent1" / "agent2" when the
+        # pipeline stopped at that agent's clarification request.
+        "stopped_at": stopped_at,
+        "clarification_question": clarification_question,
+        "reason": reason,
+        "product": dict(product),
+        # Rule 3: Agent 1's sender_info, verbatim. Agent 2 never saw it.
+        "sender_info": agent1_output.sender_info.model_dump(),
+        "search_preferences": agent1_output.search_preferences.model_dump(),
+        # Rule 1: these are Agent 2's own (Step 0), not Agent 1's list. Agent
+        # 1's answer is still on the record under ``agent1_output``.
+        "icp_industries": list(agent2.get("icp_industries") or []),
+        "industry_inference_source": agent2.get("industry_inference_source", "not_run"),
+        "buyer_profile": agent2.get("buyer_profile"),
+        "buyer_profile_source": agent2.get("buyer_profile_source", "not_run"),
+        "funnel_summary": agent2.get("funnel_summary"),
+        # The Agent 3 contract list (company_name, fit_score, match_level, reason, email).
+        "companies": list(agent2.get("companies") or []),
+        "selected": agent2.get("selected"),
+        "needs_human_review": agent2.get("needs_human_review", True),
+        "review_reason": agent2.get("review_reason", reason),
+        "agent1_output": agent1_output.model_dump(),
+        "agent2_result": agent2_result,
+    }
+
+
+def assemble_result(agent1_output: Agent1Output, agent2_result: dict, product: dict) -> dict:
+    """Combine Agent 2's result with what only Agent 1 knows (sender, preferences)."""
+    status = agent2_result["status"]
+    stopped_at = "agent2" if status == STATUS_NEEDS_CLARIFICATION else None
+    return _final_result(
+        agent1_output,
+        product,
+        status=status,
+        stopped_at=stopped_at,
+        clarification_question=agent2_result.get("prompt_for_user") if stopped_at else None,
+        reason=agent2_result.get("reason"),
+        agent2_result=agent2_result,
+    )
+
+
+def run_pipeline(
+    product_name: str,
+    product_description: str,
+    sender_name: str,
+    sender_company_name: str,
+    sender_email: str,
+    sender_phone: str,
+    preferred_city: Optional[str] = None,
+    requested_company_count: Optional[int] = None,
+    *,
+    csv_path: str = DEFAULT_PROSPECTS_CSV,
+    log_path: str = DEFAULT_LOG_PATH,
+    verbose: bool = False,
+) -> dict:
+    """Run Agent 1, then (only if it is ready) Agent 2; return the Agent 3 handoff.
+
+    Takes exactly Agent 1's inputs. ``csv_path`` / ``log_path`` / ``verbose``
+    are Agent 2 run settings.
+    """
+    agent1_output = analyze_product(
+        product_name=product_name,
+        product_description=product_description,
+        sender_name=sender_name,
+        sender_company_name=sender_company_name,
+        sender_email=sender_email,
+        sender_phone=sender_phone,
+        preferred_city=preferred_city,
+        requested_company_count=requested_company_count,
+    )
+    product = {"name": product_name, "description": product_description}
+
+    if agent1_output.status == STATUS_NEEDS_CLARIFICATION:
+        # Rule 2: hand Agent 1's question back. Calling Agent 2 here would let
+        # it treat the empty industry list as "not provided" and guess anyway,
+        # hiding that Agent 1 had already flagged the description as too vague.
+        logger.info("Agent 1 needs clarification; Agent 2 not called")
+        return _final_result(
+            agent1_output,
+            product,
+            status=STATUS_NEEDS_CLARIFICATION,
+            stopped_at="agent1",
+            clarification_question=agent1_output.clarification_question,
+            reason=AGENT1_STOP_REASON,
+            agent2_result=None,
+        )
+    if agent1_output.status != STATUS_READY:
+        raise ValueError(
+            f"Agent 1 returned unknown status {agent1_output.status!r}; "
+            f"expected {STATUS_READY!r} or {STATUS_NEEDS_CLARIFICATION!r}"
+        )
+
+    agent2_kwargs = adapt_agent1_output(agent1_output, product_description)
+    logger.info(
+        "Agent 1 ready (%d industries, not forwarded); calling Agent 2 with %s",
+        len(agent1_output.icp_industries),
+        {key: value for key, value in agent2_kwargs.items() if key != "buyer_profile"},
+    )
+    agent2_result = qualify_prospects(**agent2_kwargs, csv_path=csv_path, log_path=log_path, verbose=verbose)
+    return assemble_result(agent1_output, agent2_result, product)
