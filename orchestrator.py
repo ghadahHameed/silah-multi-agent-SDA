@@ -1,10 +1,9 @@
-"""SILAH orchestration layer: Agent 1 -> Agent 2 -> Agent 3 handoff.
+"""SILAH orchestration layer: Agent 1 -> Agent 2 -> Agent 3.
 
-The one place where Agent 1's output schema is translated into Agent 2's
-parameters and where the two results are combined for Agent 3. Neither
-agent imports the other; both stay usable on their own.
+The one place where each agent's output schema is translated into the next
+agent's input. No agent imports another; all three stay usable on their own.
 
-Three rules live here (README.md has the longer version):
+Four rules live here (README.md has the longer version):
 
 1. Agent 2 infers its own target industries. ``adapt_agent1_output`` never
    forwards Agent 1's ``icp_industries``; Agent 2's Step 0
@@ -16,8 +15,13 @@ Three rules live here (README.md has the longer version):
 2. Clarification short-circuit. If Agent 1 returns ``needs_clarification``
    the pipeline stops there with Agent 1's question; ``qualify_prospects``
    is never called. Agent 2 runs only on ``status == "ready"``.
-3. ``sender_info`` is an opaque pass-through: copied from Agent 1's output
-   onto the final result, never inspected, never handed to Agent 2.
+3. ``sender_info`` is an opaque pass-through as far as Agent 2 is concerned:
+   copied from Agent 1's output onto the final result, never handed to Agent
+   2. Agent 3 *does* use it, to sign the emails it writes.
+4. Agent 3 drafts, it does not send. ``run_pipeline`` calls it with
+   ``dry_run=True``, so a pipeline run produces reviewable drafts and never
+   touches SMTP or stdin. Sending is a deliberate, separate act: call
+   ``run_outreach_agent(..., dry_run=False)`` yourself.
 
 Run directly:  ``python demo_pipeline_run.py``
 """
@@ -28,6 +32,7 @@ from typing import Optional
 
 from dotenv import load_dotenv
 
+from outreach_agent import ContactResearch, run_outreach_agent
 from product_agent import Agent1Output, analyze_product
 from qualification_agent import DEFAULT_LOG_PATH, DEFAULT_PROSPECTS_CSV, qualify_prospects
 from scoring_config import OPENAI_MODEL as AGENT2_MODEL
@@ -95,6 +100,79 @@ def adapt_agent1_output(agent1_output: Agent1Output, original_product_text: str)
     }
 
 
+def contact_email(company: dict) -> Optional[str]:
+    """The company's real email address, or None when there isn't one.
+
+    Agent 2 never leaves ``email`` blank: when a company has no address on
+    file it puts a human-review sentence there instead ("needs human review
+    - high fit but no contact info on file, search required"). Agent 3 must
+    not try to mail that sentence, so anything that is not shaped like an
+    address is reported as missing. Checking the shape rather than matching
+    Agent 2's exact wording keeps this working if that note is reworded.
+    """
+    value = str(company.get("email") or "").strip()
+    if not value or any(character.isspace() for character in value):
+        return None
+    local, separator, domain = value.partition("@")
+    if not separator or not local or "." not in domain:
+        return None
+    return value
+
+
+def adapt_agent2_company(company: dict) -> ContactResearch:
+    """Maps one entry of Agent 2's ``companies`` list to Agent 3's input.
+
+    Agent 2's handoff carries ``company_id``, ``company_name`` and ``email``;
+    Agent 3's ``ContactResearch`` wants the first two plus ``company_email``
+    and a ``research_status``. ``fit_score``, ``match_level`` and ``reason``
+    have no counterpart and are deliberately not forced into one - Agent 3
+    writes from the product and the company, not from Agent 2's scoring.
+    """
+    email = contact_email(company)
+    return ContactResearch(
+        company_id=str(company.get("company_id") or "unknown"),
+        company_name=str(company.get("company_name") or ""),
+        company_email=email,
+        # Agent 2 looked the address up in the dataset; nobody researched a
+        # missing one yet, which is exactly what Agent 3 flags for review.
+        research_status="found_in_dataset" if email else "no_contact_on_file",
+    )
+
+
+def run_outreach(result: dict, *, dry_run: bool = True, approve=None, app_password: str = "") -> list:
+    """Run Agent 3 over the companies in a finished pipeline result.
+
+    Returns one ``OutreachResult`` dict per company, in the same order.
+    ``dry_run`` defaults to True: emails are drafted for review, nothing is
+    sent and nothing is asked on stdin (rule 4). The sender block comes from
+    Agent 1's ``sender_info``, which is what it was carried through for.
+    """
+    sender = result["sender_info"]
+    product_name = result["product"]["name"]
+    outreach: list = []
+    for company in result["companies"]:
+        contact = adapt_agent2_company(company)
+        record = run_outreach_agent(
+            contact,
+            product_name,
+            sender["name"],
+            sender["company_name"],
+            sender["email"],
+            sender["phone"],
+            app_password,
+            dry_run=dry_run,
+            approve=approve,
+        )
+        outreach.append(record.model_dump())
+    logger.info(
+        "Agent 3: %d companies -> %s",
+        len(outreach),
+        {status: sum(1 for r in outreach if r["outreach_status"] == status) for status in
+         {r["outreach_status"] for r in outreach}} or "nothing to draft",
+    )
+    return outreach
+
+
 def _final_result(
     agent1_output: Agent1Output,
     product: dict,
@@ -130,6 +208,9 @@ def _final_result(
         "selected": agent2.get("selected"),
         "needs_human_review": agent2.get("needs_human_review", True),
         "review_reason": agent2.get("review_reason", reason),
+        # Agent 3's drafts, one per company in the same order, or [] when the
+        # outreach stage did not run (pipeline stopped early, or outreach=False).
+        "outreach": [],
         "agent1_output": agent1_output.model_dump(),
         "agent2_result": agent2_result,
     }
@@ -163,11 +244,19 @@ def run_pipeline(
     csv_path: str = DEFAULT_PROSPECTS_CSV,
     log_path: str = DEFAULT_LOG_PATH,
     verbose: bool = False,
+    outreach: bool = True,
 ) -> dict:
-    """Run Agent 1, then (only if it is ready) Agent 2; return the Agent 3 handoff.
+    """Run all three agents in order and return the combined result.
 
-    Takes exactly Agent 1's inputs. ``csv_path`` / ``log_path`` / ``verbose``
-    are Agent 2 run settings.
+    Agent 1 profiles the product; Agent 2 qualifies and ranks companies (only
+    if Agent 1 is ready, rule 2); Agent 3 drafts one outreach email per
+    shortlisted company. Takes exactly Agent 1's inputs. ``csv_path`` /
+    ``log_path`` / ``verbose`` are Agent 2 run settings.
+
+    ``outreach`` runs the Agent 3 stage; set it False to stop after Agent 2.
+    Agent 3 is always called in dry-run mode here: it drafts for review and
+    never sends (rule 4). ``run_outreach(result, dry_run=False)`` is the
+    deliberate second step that actually sends.
     """
     agent1_output = analyze_product(
         product_name=product_name,
@@ -208,4 +297,11 @@ def run_pipeline(
         {key: value for key, value in agent2_kwargs.items() if key != "buyer_profile"},
     )
     agent2_result = qualify_prospects(**agent2_kwargs, csv_path=csv_path, log_path=log_path, verbose=verbose)
-    return assemble_result(agent1_output, agent2_result, product)
+    result = assemble_result(agent1_output, agent2_result, product)
+
+    if outreach and result["companies"]:
+        # Drafts only. Nothing here can send an email or block on stdin.
+        result["outreach"] = run_outreach(result, dry_run=True)
+    elif outreach:
+        logger.info("Agent 3 skipped: Agent 2 returned no companies (%s)", result["status"])
+    return result

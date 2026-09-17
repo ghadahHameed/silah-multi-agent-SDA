@@ -1,26 +1,33 @@
 # SILAH — Agent 1 → Agent 2 → Agent 3 pipeline
 
-This branch holds both agents' code side by side plus the orchestration layer that
+This branch holds all three agents' code side by side plus the orchestration layer that
 connects them. Each agent is documented in its own file:
 
 - [README_agent1.md](README_agent1.md) — Agent 1, Prospect Discovery (`product_agent.py`)
 - [README_agent2.md](README_agent2.md) — Agent 2, Qualification & Prioritization (`qualification_agent.py`, `scoring.py`)
+- Agent 3, Outreach (`outreach_agent.py`) has no README of its own yet; its behaviour is described under rule 4 below.
+
+`DataBsase.py` (Agent 1's Supabase persistence helpers) is here too. Nothing in the pipeline
+imports it and it needs its own `SUPABASE_URL` / `SUPABASE_KEY`, so it is optional.
 
 ## Pipeline
 
 ```
 user input (product + sender + search preferences)
         ↓
-Agent 1  product_agent.analyze_product        -> Agent1Output
-        ↓  orchestrator.adapt_agent1_output   (the ONLY place Agent 1's schema is reshaped)
+Agent 1  product_agent.analyze_product         -> Agent1Output
+        ↓  orchestrator.adapt_agent1_output    (the ONLY place Agent 1's schema is reshaped)
 Agent 2  qualification_agent.qualify_prospects -> ranked companies
         ↓  orchestrator.assemble_result        (adds sender_info + product back in)
-Agent 3  handoff dict (companies + product + sender_info)
+        ↓  orchestrator.adapt_agent2_company   (the ONLY place Agent 2's schema is reshaped)
+Agent 3  outreach_agent.run_outreach_agent     -> one drafted email per company
 ```
 
-Entry point: `orchestrator.run_pipeline(...)` takes exactly Agent 1's inputs and returns the
-Agent 3 handoff. `python demo_pipeline_run.py` runs the sample cyber-training product
-end to end and prints the funnel, the shortlist and the pass-through checks.
+Entry point: `orchestrator.run_pipeline(...)` takes exactly Agent 1's inputs and runs all
+three agents, returning the combined result (`companies` from Agent 2, `outreach` from Agent
+3, plus `sender_info` and `product`). Pass `outreach=False` to stop after Agent 2.
+`python demo_pipeline_run.py` runs the sample cyber-training product end to end and prints
+the funnel, the shortlist, the drafts and the pass-through checks.
 
 ## Orchestration rules
 
@@ -34,9 +41,14 @@ end to end and prints the funnel, the shortlist and the pass-through checks.
    pipeline stops there: the result carries Agent 1's `clarification_question` and
    `qualify_prospects` is never called. Agent 2 runs only when Agent 1's status is `"ready"`.
    Agent 2's own `needs_clarification` is surfaced the same way (`stopped_at == "agent2"`).
-3. **`sender_info` is an opaque pass-through.** It has no home in Agent 2's parameters and is
-   not forced into one: the orchestrator copies it from Agent 1's output straight onto the final
-   result, untouched, for Agent 3.
+3. **`sender_info` is an opaque pass-through as far as Agent 2 is concerned.** It has no home
+   in Agent 2's parameters and is not forced into one: the orchestrator copies it from Agent 1's
+   output straight onto the final result, untouched. Agent 3 then uses it to sign the emails.
+4. **Agent 3 drafts, it does not send.** `run_pipeline` always calls it with `dry_run=True`, so
+   a pipeline run produces reviewable drafts (`outreach_status: "DRAFT"`) and never touches SMTP
+   or stdin. Sending is a deliberate second step: `orchestrator.run_outreach(result,
+   dry_run=False, approve=..., app_password=...)`, which goes through the approval callback
+   (defaulting to a stdin prompt) before `smtplib` is involved at all.
 
 Field mapping (`adapt_agent1_output`):
 
@@ -49,14 +61,30 @@ Field mapping (`adapt_agent1_output`):
 | `icp_industries`                              | **not passed** (rule 1)       |
 | `sender_info`, `status`, `clarification_question` | not passed (carried by the orchestrator) |
 
+Field mapping (`adapt_agent2_company`):
+
+| Agent 2 (`companies` entry)   | Agent 3 (`ContactResearch`) |
+|-------------------------------|------------------------------|
+| `company_id`                  | `company_id`                 |
+| `company_name`                | `company_name`               |
+| `email`                       | `company_email`, **but only if it is a real address** |
+| *(derived)*                   | `research_status`            |
+| `fit_score`, `match_level`, `reason` | not passed (Agent 3 writes from the product and the company) |
+
+That `email` caveat matters: when a company has no address on file, Agent 2 puts a
+human-review sentence in the field rather than leaving it blank. `orchestrator.contact_email`
+checks the shape of the value, so Agent 3 receives `None` and flags the company for review
+instead of trying to mail a sentence.
+
 ## Configuration
 
-One `.env` in the project root, read by both agents (see `.env.example`):
+One `.env` in the project root, read by all three agents (see `.env.example`):
 
 ```
-SILAH_OPENAI_API_KEY=sk-...      # required by both agents
-OPENAI_MODEL=gpt-5.6-luna        # Agent 1 reads this; Agent 2 uses scoring_config.OPENAI_MODEL (same value)
+SILAH_OPENAI_API_KEY=sk-...      # required by all three agents
+OPENAI_MODEL=gpt-5.6-luna        # Agents 1 and 3 read this; Agent 2 uses scoring_config.OPENAI_MODEL (same value)
 # OPENAI_BASE_URL=               # optional custom endpoint (the OpenAI SDK's own variable name)
+# SUPABASE_URL= / SUPABASE_KEY=  # only for DataBsase.py, not used by the pipeline
 ```
 
 `OPENAI_MODEL` here must match `scoring_config.OPENAI_MODEL`; the orchestrator logs a warning
@@ -67,7 +95,8 @@ at import if they differ.
 ```bash
 pip install -r requirements.txt
 pytest test_orchestrator.py test_agent2_scoring.py -q   # offline, no key needed
-python demo_pipeline_run.py                              # live end-to-end (~22 API calls)
+python demo_pipeline_run.py                              # live end-to-end (~27 API calls)
 python test_agent.py                                     # Agent 1's own live checks
 python demo_agent2_run.py                                # Agent 2 alone, interactive
+python test_outreach.py                                  # Agent 3's own live checks (drafts only)
 ```

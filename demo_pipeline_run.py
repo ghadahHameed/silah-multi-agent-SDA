@@ -1,4 +1,4 @@
-"""Live end-to-end run of the SILAH pipeline: Agent 1 -> orchestrator -> Agent 2.
+"""Live end-to-end run of the SILAH pipeline: Agent 1 -> Agent 2 -> Agent 3.
 
 Not a test: the same end-to-end check as the 2026-09-16 integration report
 (the cyber-training product, Riyadh, 5 companies), now going through
@@ -13,7 +13,12 @@ Not a test: the same end-to-end check as the 2026-09-16 integration report
   own one-sentence profile (no extra API calls; the embedding model is local
   and Agent 2's profile is already in the Step 0 cache from this run).
 
-Costs about 22 API calls (Agent 1, Step 0, up to 20 Stage 2 calls).
+It also runs the Agent 3 stage, which drafts one email per shortlisted
+company. Drafts only: run_pipeline always calls Agent 3 with dry_run=True, so
+nothing is sent and nothing is asked on stdin.
+
+Costs about 27 API calls (Agent 1, Step 0, up to 20 Stage 2 calls, one Agent
+3 draft per shortlisted company).
 Run with:  ``python demo_pipeline_run.py``
 """
 
@@ -157,8 +162,24 @@ def main() -> None:
                 f"{[(name, round(sim, 3)) for name, sim in sims.items() if name in shortlisted]}"
             )
 
-    banner("AGENT 3 HANDOFF (result['companies'])")
+    banner("AGENT 2 -> AGENT 3 HANDOFF (result['companies'])")
     print(json.dumps(result["companies"], indent=2, ensure_ascii=False))
+
+    banner(f"AGENT 3 - {len(result['outreach'])} DRAFTS (nothing sent; dry run)")
+    statuses = Counter(record["outreach_status"] for record in result["outreach"])
+    print(f"statuses: {dict(statuses)}")
+    print("nothing was sent:", all(r["outreach_status"] != "SENT" for r in result["outreach"]))
+    for record in result["outreach"]:
+        print(f"\n--- {record['company_name']} ({record['company_id']}) [{record['outreach_status']}] ---")
+        print(f"    {record['status_reason']}")
+        if record["email_subject"]:
+            print(f"    Subject: {record['email_subject']}")
+            body = record["email_body"] or ""
+            for line in body.splitlines()[:6]:
+                print(f"    | {line}")
+            remaining = max(0, len(body.splitlines()) - 6)
+            if remaining:
+                print(f"    | ... {remaining} more lines")
 
 
 def _expected_sender() -> dict:

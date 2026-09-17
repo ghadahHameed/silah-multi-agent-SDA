@@ -359,3 +359,160 @@ def test_industry_gate_uses_agent2_inference_not_agent1_list(monkeypatch, offlin
     assert by_id["C3"]["stage"] == "pre-filtered" and by_id["C3"]["pre_filter_cut"] == "industry"
     assert by_id["C4"]["stage"] == "location-filtered"
     assert result["sender_info"] == SENDER
+
+
+# --------------------------------------------------------------------------- #
+# 5. Agent 3 stage - the adapter, and the guarantee that a run never sends
+# --------------------------------------------------------------------------- #
+
+from outreach_agent import ContactResearch, OutreachResult  # noqa: E402
+from scoring import NO_CONTACT_NOTE  # noqa: E402
+
+
+class FakeAgent3:
+    """Stands in for Agent 3, recording exactly how the orchestrator called it."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, contact, product_name, sender_name, sender_company, sender_email,
+                 sender_phone, app_password="", *, dry_run=True, approve=None):
+        self.calls.append({
+            "contact": contact,
+            "product_name": product_name,
+            "sender": (sender_name, sender_company, sender_email, sender_phone),
+            "app_password": app_password,
+            "dry_run": dry_run,
+            "approve": approve,
+        })
+        return OutreachResult(
+            company_id=contact.company_id,
+            company_name=contact.company_name,
+            outreach_status="DRAFT" if contact.company_email else "REVIEW",
+            status_reason="fake draft",
+            email_subject="Subject" if contact.company_email else None,
+            email_body="Body" if contact.company_email else None,
+        )
+
+
+@pytest.fixture(autouse=True)
+def fake_agent3(monkeypatch):
+    """Agent 3 is faked in every test here: no API key, no SMTP, no stdin."""
+    fake = FakeAgent3()
+    monkeypatch.setattr(orchestrator, "run_outreach_agent", fake)
+    return fake
+
+
+def test_contact_email_rejects_agent2s_human_review_note():
+    # Agent 2 puts this sentence in `email` when a company has no address.
+    note = NO_CONTACT_NOTE.format(fit="high")
+    assert orchestrator.contact_email({"email": note}) is None
+    assert orchestrator.contact_email({"email": ""}) is None
+    assert orchestrator.contact_email({"email": None}) is None
+    assert orchestrator.contact_email({}) is None
+    # A real address survives, trimmed of nothing it should keep.
+    assert orchestrator.contact_email({"email": "hello@cybershield.example"}) == "hello@cybershield.example"
+
+
+def test_adapt_agent2_company_maps_the_fields_agent3_needs():
+    contact = orchestrator.adapt_agent2_company({
+        "company_id": "C1",
+        "company_name": "CyberShield Riyadh",
+        "fit_score": 0.8,
+        "match_level": "high match",
+        "reason": "strong fit",
+        "email": "hello@cybershield.example",
+    })
+    assert isinstance(contact, ContactResearch)
+    assert contact.company_id == "C1"
+    assert contact.company_name == "CyberShield Riyadh"
+    assert contact.company_email == "hello@cybershield.example"
+    assert contact.research_status == "found_in_dataset"
+
+
+def test_adapt_agent2_company_flags_a_missing_address_instead_of_mailing_the_note():
+    contact = orchestrator.adapt_agent2_company({
+        "company_id": "C2",
+        "company_name": "No Contact Co",
+        "email": NO_CONTACT_NOTE.format(fit="medium"),
+    })
+    assert contact.company_email is None  # never the sentence
+    assert contact.research_status == "no_contact_on_file"
+
+
+def test_pipeline_drafts_one_email_per_company_signed_with_agent1s_sender(fake_agents, fake_agent3):
+    result = run_pipeline(**PIPELINE_INPUT)
+
+    assert len(fake_agent3.calls) == len(result["companies"]) == 1
+    (call,) = fake_agent3.calls
+    assert call["contact"].company_id == "C1"
+    assert call["product_name"] == PRODUCT_NAME
+    # sender_info is carried for exactly this: Agent 3 signs the email with it.
+    assert call["sender"] == (SENDER["name"], SENDER["company_name"], SENDER["email"], SENDER["phone"])
+
+    assert [r["outreach_status"] for r in result["outreach"]] == ["DRAFT"]
+    assert result["outreach"][0]["company_id"] == "C1"
+    assert result["outreach"][0]["email_body"] == "Body"
+
+
+def test_pipeline_never_sends_and_never_prompts(fake_agents, fake_agent3):
+    run_pipeline(**PIPELINE_INPUT)
+    (call,) = fake_agent3.calls
+    assert call["dry_run"] is True  # rule 4: a pipeline run drafts, it does not send
+    assert call["approve"] is None  # so no approval callback and no stdin prompt
+    assert call["app_password"] == ""  # nothing that could authenticate to SMTP
+
+
+def test_outreach_false_stops_after_agent2(fake_agents, fake_agent3):
+    result = run_pipeline(**PIPELINE_INPUT, outreach=False)
+    assert fake_agent3.calls == []
+    assert result["outreach"] == []
+    assert result["companies"]  # Agent 2 still ran
+
+
+def test_agent3_is_not_called_when_the_pipeline_stops_at_agent1(fake_agents, fake_agent3):
+    fake_agents.agent1_output = make_agent1_output(status="needs_clarification")
+    result = run_pipeline(**PIPELINE_INPUT)
+    assert fake_agents.agent2_calls == []
+    assert fake_agent3.calls == []
+    assert result["outreach"] == []
+
+
+def test_agent3_is_not_called_when_agent2_returns_no_companies(fake_agents, fake_agent3):
+    fake_agents.agent2_result = make_agent2_result(status="no_matches", companies=[], reason="none")
+    result = run_pipeline(**PIPELINE_INPUT)
+    assert fake_agent3.calls == []
+    assert result["outreach"] == []
+
+
+def test_run_outreach_can_be_asked_to_send_explicitly(fake_agents, fake_agent3):
+    """Sending is a separate, deliberate call - never something run_pipeline does."""
+    result = run_pipeline(**PIPELINE_INPUT, outreach=False)
+    decisions = []
+
+    orchestrator.run_outreach(
+        result, dry_run=False, approve=lambda c, s, b: decisions.append(c.company_id) or True,
+        app_password="secret",
+    )
+
+    (call,) = fake_agent3.calls
+    assert call["dry_run"] is False
+    assert call["approve"] is not None
+    assert call["app_password"] == "secret"
+
+
+def test_agent3_without_a_company_email_needs_review_and_calls_no_model(monkeypatch):
+    """Agent 3's own guard, exercised for real: no address means no API call."""
+    import outreach_agent
+
+    def _boom():
+        raise AssertionError("the model must not be built for a company with no address")
+
+    monkeypatch.setattr(outreach_agent, "_get_chain", _boom)
+    record = outreach_agent.run_outreach_agent(
+        ContactResearch(company_id="C9", company_name="No Contact Co", company_email=None,
+                        research_status="no_contact_on_file"),
+        "Cybersecurity Awareness Platform", "Aseel", "Silah", "aseel@example.com", "+966500000000",
+    )
+    assert record.outreach_status == "REVIEW"
+    assert record.email_subject is None

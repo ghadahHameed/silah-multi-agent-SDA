@@ -33,14 +33,16 @@ class OutreachResult(BaseModel):
     email_body: str | None = None
 
 # 4. Agent Setup (Using OpenAI Directly with your custom model)
-# 4. Agent Setup (Using OpenAI Directly with your custom model)
-llm = ChatOpenAI(
-    model="gpt-5.6-luna",
-    temperature=0.7,
-    model_kwargs={"reasoning_effort": "none"}  # أضفنا هذا السطر لحل المشكلة
-) 
+#
+# Shared configuration -- the same variable names Agents 1 and 2 read, so one
+# .env serves the whole pipeline (see .env.example):
+#   SILAH_OPENAI_API_KEY  required. Project-scoped name, deliberately not the
+#                         global OPENAI_API_KEY.
+#   OPENAI_MODEL          optional; defaults to DEFAULT_OPENAI_MODEL below.
+#   OPENAI_BASE_URL       optional custom endpoint.
+DEFAULT_OPENAI_MODEL = "gpt-5.6-luna"
 
-llm_with_tools = llm.bind_tools([send_email_tool])
+_chain_cache: dict = {}
 
 prompt = ChatPromptTemplate.from_messages([
     ("system", 
@@ -62,7 +64,29 @@ prompt = ChatPromptTemplate.from_messages([
     )
 ])
 
-chain = prompt | llm_with_tools
+def _get_chain():
+    """Build the prompt|model chain once, on first use.
+
+    Built lazily rather than at import so this module (and the orchestrator
+    that imports it) loads without credentials; the key is only needed when
+    an email is actually drafted.
+    """
+    if "chain" not in _chain_cache:
+        api_key = os.getenv("SILAH_OPENAI_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError(
+                "SILAH_OPENAI_API_KEY is not set; Agent 3 cannot call the model. "
+                "Export it or add it to .env in the project root."
+            )
+        llm = ChatOpenAI(
+            model=os.getenv("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL,
+            api_key=api_key,
+            base_url=os.getenv("OPENAI_BASE_URL") or None,
+            temperature=0.7,
+            model_kwargs={"reasoning_effort": "none"}  # أضفنا هذا السطر لحل المشكلة
+        )
+        _chain_cache["chain"] = prompt | llm.bind_tools([send_email_tool])
+    return _chain_cache["chain"]
 
 # 5. Real SMTP Email Sender Function
 def send_actual_email(sender_email: str, sender_password: str, to_email: str, subject: str, body: str) -> bool:
@@ -92,6 +116,20 @@ def send_actual_email(sender_email: str, sender_password: str, to_email: str, su
         return False
 
 # 6. Core Agent Logic
+def console_approval(contact_data: "ContactResearch", email_subject: str, email_body: str) -> bool:
+    """Default approval step for interactive use: show the draft, ask on stdin.
+
+    Only ever called when ``dry_run=False``. An automated caller passes its own
+    ``approve`` callable (or leaves ``dry_run`` on) instead, so importing this
+    module never blocks a pipeline or a test on input().
+    """
+    print(f"\n[HUMAN REVIEW REQUIRED for {contact_data.company_name}]")
+    print(f"Subject: {email_subject}")
+    print(f"Body:\n{email_body}")
+    print("-" * 40)
+    return input("Do you approve sending this email? (y/n): ").strip().lower() == "y"
+
+
 def run_outreach_agent(
     contact_data: ContactResearch, 
     product_name: str, 
@@ -99,8 +137,23 @@ def run_outreach_agent(
     sender_company: str, 
     sender_email: str,
     sender_phone: str,
-    sender_app_password: str
+    sender_app_password: str = "",
+    *,
+    dry_run: bool = True,
+    approve=None,
 ) -> OutreachResult:
+    """Draft an outreach email for one company; send it only when told to.
+
+    ``dry_run`` defaults to True: the email is drafted and returned with
+    ``outreach_status="DRAFT"``, nothing is shown for approval and nothing is
+    sent. That is the safe default for an automated pipeline run.
+
+    Pass ``dry_run=False`` to go through the approval step and actually send.
+    ``approve`` is then the decision callback ``(contact, subject, body) ->
+    bool``; it defaults to ``console_approval``, which prompts on stdin.
+    Sending still needs a real ``sender_app_password``; without one
+    ``send_actual_email`` stays in its simulation mode.
+    """
     
     if not contact_data.company_email:
         print(f"\n[WARNING] Cannot send email to {contact_data.company_name} (Missing Email).")
@@ -111,7 +164,7 @@ def run_outreach_agent(
             status_reason="Missing company email. Needs human review."
         )
     
-    response = chain.invoke({
+    response = _get_chain().invoke({
         "product_name": product_name,
         "company_name": contact_data.company_name,
         "company_email": contact_data.company_email,
@@ -127,14 +180,20 @@ def run_outreach_agent(
                 email_subject = tool_call['args'].get('subject', 'No Subject')
                 email_body = tool_call['args'].get('body', 'No Body')
                 
-                print(f"\n[HUMAN REVIEW REQUIRED for {contact_data.company_name}]")
-                print(f"Subject: {email_subject}")
-                print(f"Body:\n{email_body}")
-                print("-" * 40)
-                
-                approval = input("Do you approve sending this email? (y/n): ")
-                
-                if approval.strip().lower() == 'y':
+                if dry_run:
+                    # Drafted only: no approval prompt, no SMTP, no stdin.
+                    return OutreachResult(
+                        company_id=contact_data.company_id,
+                        company_name=contact_data.company_name,
+                        outreach_status="DRAFT",
+                        status_reason="Drafted for review (dry run); nothing was sent.",
+                        email_subject=email_subject,
+                        email_body=email_body
+                    )
+
+                decision = (approve or console_approval)(contact_data, email_subject, email_body)
+
+                if decision:
                     success = send_actual_email(
                         sender_email, 
                         sender_app_password, 
