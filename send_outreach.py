@@ -115,7 +115,8 @@ def main() -> None:
     if failures:
         stripped = password.replace(" ", "")
         print()
-        print(f"{failures} message(s) failed. Common causes of a 535 Authentication unsuccessful:")
+        print(f"{failures} message(s) failed. An SMTP 534 or 535 means the login was refused, not")
+        print("that the address was wrong. The usual causes:")
         if len(stripped) != 16:
             print(f"  - The password in .env is {len(stripped)} characters; an app password is 16.")
             print("    A normal account password does not work for SMTP.")
