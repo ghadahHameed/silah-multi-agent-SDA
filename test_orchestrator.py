@@ -77,9 +77,10 @@ def make_agent2_result(status="ok", **overrides):
         "status": status,
         "reason": None,
         "prompt_for_user": None,
-        "funnel_summary": "4 loaded -> 3 in Riyadh -> 1 with industry match -> 1 passing revenue tier -> 1 scored",
+        "funnel_summary": "4 loaded -> 3 in Riyadh -> 1 with industry match -> 1 scored",
         "companies": [
             {
+                "company_id": "C1",
                 "company_name": "CyberShield Riyadh",
                 "fit_score": 0.8,
                 "match_level": "high match",
@@ -352,6 +353,7 @@ def test_industry_gate_uses_agent2_inference_not_agent1_list(monkeypatch, offlin
 
     assert result["status"] == "ok"
     assert [company["company_name"] for company in result["companies"]] == ["CyberShield Riyadh"]
+    assert result["companies"][0]["company_id"] == "C1"  # Agent 3's contact research keys on it
     by_id = {entry["company_id"]: entry for entry in result["agent2_result"]["evaluation_log"]}
     assert by_id["C2"]["stage"] == "pre-filtered" and by_id["C2"]["pre_filter_cut"] == "industry"
     assert by_id["C3"]["stage"] == "pre-filtered" and by_id["C3"]["pre_filter_cut"] == "industry"

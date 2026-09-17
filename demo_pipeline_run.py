@@ -93,16 +93,26 @@ def main() -> None:
     log = result["agent2_result"]["evaluation_log"]
     industry_by_id = {c["company_id"]: c["industry"] for c in load_prospects(DEFAULT_PROSPECTS_CSV)}
     scored = sorted((e for e in log if e["stage"] == "scored"), key=lambda e: e["fit_score"], reverse=True)
-    industry_by_name = {e["company_name"]: industry_by_id.get(e["company_id"], "?") for e in scored}
 
     banner(f"SHORTLIST - top {len(result['companies'])} handed to Agent 3")
+    print("company_id present in every handoff entry:", all("company_id" in c for c in result["companies"]))
     for rank, company in enumerate(result["companies"], start=1):
         print(
-            f"{rank}. {company['company_name']}  [{industry_by_name.get(company['company_name'], '?')}]  "
+            f"{rank}. {company['company_name']} ({company['company_id']})  "
+            f"[{industry_by_id.get(company['company_id'], '?')}]  "
             f"fit {company['fit_score']:.2f} ({company['match_level']})  email: {company['email']}"
         )
-    print(f"\nall {len(scored)} LLM-scored companies by industry: {dict(Counter(industry_by_name.values()))}")
-    print("fit_scores of the scored set:", [round(e["fit_score"], 2) for e in scored])
+
+    banner(f"ALL {len(scored)} LLM-SCORED COMPANIES, by fit_score (revenue is a score, not a gate)")
+    print(f"{'#':>2}  {'company':30s} {'industry':24s} {'tier':7s} {'rev':>4} {'emb':>5} {'desc':>5} {'fit':>5}  sent")
+    for rank, e in enumerate(scored, start=1):
+        print(
+            f"{rank:2d}  {e['company_name'][:30]:30s} {industry_by_id.get(e['company_id'], '?')[:24]:24s} "
+            f"{e['revenue_tier']:7s} {e['revenue_score']:4.1f} {e['embedding_score']:5.2f} "
+            f"{e['description_score']:5.2f} {e['fit_score']:5.2f}  {'yes' if e['selected'] else ''}"
+        )
+    print(f"by industry: {dict(Counter(industry_by_id.get(e['company_id'], '?') for e in scored))}")
+    print(f"by revenue tier: {dict(Counter(e['revenue_tier'] for e in scored))}")
 
     banner("SENDER_INFO PASS-THROUGH")
     print("sender_info in final result:", json.dumps(result["sender_info"]))

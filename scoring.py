@@ -18,24 +18,25 @@ Step 0 — ICP inference, ONE LLM call per run (not per company):
   cleanly. Callers may pass ``icp_industries`` / ``buyer_profile`` to pin
   either; sources are recorded on every log entry.
 
-Stage 1 — sequential hard-cut pre-filter, no API calls, every company. Each
-step is pass/fail, not a weight; a company failing one never reaches the LLM:
+Stage 1 — pre-filter, no API calls, every company. Two hard gates (pass/fail,
+not weights) and a cap; a company failing a gate never reaches the LLM:
 
 * Step 1 ``target_location`` (optional) – case-insensitive exact match on
   ``location``
 * Step 2 ``score_industry``    – graded fuzzy lookup, best match across the
   target industries (industry_lookup.py); must be > 0 (exact, adjacent or
   fuzzy match)
-* Step 3 ``score_revenue``     – deterministic revenue-tier lookup; tier must
-  not be "low" or missing
-* Step 4 cap                   – if more than ``LLM_PREFILTER_TOP_N`` survive,
-  the top N by industry_score (exact match first), then revenue_sar as the
-  tie-breaker (then embedding_score, then company_id). Revenue never
-  outranks a stronger industry match.
+* Step 3 cap                   – if more than ``LLM_PREFILTER_TOP_N`` survive,
+  the top N by industry_score (exact match first), then ``pre_filter_score``
+  as the tie-breaker (within an industry tie that is 0.30*revenue_score +
+  0.40*embedding_score), then revenue_sar, then company_id. Revenue never
+  outranks a stronger industry match, and it is NOT a gate: ``score_revenue``
+  only sets ``revenue_score`` (a "low" or missing tier scores 0.3 / 0.0 in
+  the blend and the fit formula but stays eligible), so a small specialist
+  with a strong description can outrank a giant with a weak one.
 * ``calculate_pre_filter_score`` – records the components plus the LOCAL
-  Sentence-Transformers ``embedding_score`` (Step 4 tiebreak and the Stage 2
-  fallback) and an audit-only ``pre_filter_score`` blend that does NOT decide
-  the shortlist.
+  Sentence-Transformers ``embedding_score`` (the Step 3 blend and the Stage 2
+  fallback) and the ``pre_filter_score`` blend.
 
 Stage 2 — shortlist only (gate survivors, at most ``LLM_PREFILTER_TOP_N``):
 
@@ -111,7 +112,6 @@ from scoring_config import (
     MAX_DESCRIPTION_LENGTH,
     OPENAI_MODEL,
     PREFILTER_MIN_INDUSTRY_SCORE,
-    PREFILTER_REVENUE_CUT_TIERS,
     REVENUE_MISSING_SCORE,
     REVENUE_TIERS,
     REVENUE_WEIGHT,
@@ -209,7 +209,8 @@ def _classify_revenue(revenue_sar) -> tuple[float, str, str]:
 
     The tier name is one of the ``REVENUE_TIERS`` labels ("top" / "mid" /
     "low") or "missing" when revenue_sar is absent, non-numeric or negative.
-    The Step 3 gate cuts on the tier name (``PREFILTER_REVENUE_CUT_TIERS``).
+    Revenue is not a gate: the tier only sets ``revenue_score`` (and is logged
+    as ``revenue_tier``); a "low" or missing tier stays eligible for the LLM.
     """
     try:
         value = float(revenue_sar)
@@ -240,7 +241,7 @@ def score_revenue(revenue_sar, industry: str = "") -> float:
 
 
 # --------------------------------------------------------------------------- #
-# Local embeddings — Stage 1 embedding_score (Step 4 tie-break, Stage 2 fallback)
+# Local embeddings — Stage 1 embedding_score (Step 3 blend, Stage 2 fallback)
 # --------------------------------------------------------------------------- #
 
 _embedding_model_cache: dict = {}
@@ -744,8 +745,8 @@ class ClarificationNeeded(Exception):
     call *succeeds* but returns no target industry (``industry_inference_source
     == "llm_empty"``). Letting the run continue would silently turn the Step 2
     industry gate into a pass-through - every company in the city reaches the
-    revenue gate and the largest twenty get scored on nothing but size - which
-    is exactly the failure this guards against. An inference *outage*
+    Step 3 cap and twenty get scored on size and description similarity alone
+    - which is exactly the failure this guards against. An inference *outage*
     (``"llm_failed"``) is a different situation and is not raised here.
 
     ``as_dict()`` is the structured result a caller can return or show:
@@ -838,21 +839,23 @@ def calculate_pre_filter_score(company: dict, icp: ICPProfile, verbose: bool = F
     """Compute one company's Stage 1 components; the gates in ``rank_prospects`` decide.
 
     Records industry_score, revenue_score + revenue_tier (+ the raw revenue_sar
-    for the Step 4 ranking), the local ``embedding_score`` (cosine similarity
-    normalised on the fixed ``scoring_config.DESCRIPTION_SIMILARITY_LOW/HIGH``
-    scale; the Step 4 tiebreak and the Stage 2 fallback if the LLM call fails)
-    and an audit-only blend:
+    as the last Step 3 tie-breaker), the local ``embedding_score`` (cosine
+    similarity normalised on the fixed ``scoring_config.DESCRIPTION_SIMILARITY_LOW/HIGH``
+    scale; part of the Step 3 blend and the Stage 2 fallback if the LLM call
+    fails) and the blend:
 
     pre_filter_score = 0.30*industry_score + 0.30*revenue_score + 0.40*embedding_score
 
-    pre_filter_score does NOT decide the shortlist - the sequential hard gates
-    (industry match, revenue tier, then a rank by industry_score and revenue_sar)
-    do. It is kept in the
-    log so a cut company's full picture is still visible.
+    The industry gate decides who is eligible; pre_filter_score decides the
+    Step 3 order among eligible companies after industry_score (within an
+    industry tie it reduces to 0.30*revenue_score + 0.40*embedding_score, so
+    a low revenue tier costs at most 0.21 and a strong description can make
+    it up). Revenue is not a gate. The record is kept in the log so a cut
+    company's full picture is still visible.
 
     Returns the audit-trail record with ``stage="pre-filtered"``,
-    ``pre_filter_cut=None`` and no description_score / fit_score; the gates
-    fill in ``pre_filter_cut`` and Stage 2 upgrades shortlisted records.
+    ``pre_filter_cut=None`` and no description_score / fit_score; the gate and
+    the cap fill in ``pre_filter_cut`` and Stage 2 upgrades shortlisted records.
     """
     company_id = company.get("company_id", "unknown")
     company_name = company.get("company_name", "")
@@ -1005,12 +1008,14 @@ def calculate_fit_score(company: dict, icp: ICPProfile, record: dict, verbose: b
 # --------------------------------------------------------------------------- #
 # Agent-3 handoff — the approved output contract
 #
-#   {"company_name": ..., "fit_score": 0.66, "match_level": "medium match",
+#   {"company_id": ..., "company_name": ..., "fit_score": 0.66,
+#    "match_level": "medium match",
 #    "reason": <the LLM's one-sentence verdict>,
 #    "email": <address on file, or a "needs human review" note>}
 #
-# Nothing else: company_id, the component scores, pre_filter_score and the
-# reasoning trace stay in evaluation_log / the JSONL file for developers.
+# company_id is there because Agent 3's contact research keys on it. Nothing
+# else: the component scores, pre_filter_score and the reasoning trace stay
+# in evaluation_log / the JSONL file for developers.
 # --------------------------------------------------------------------------- #
 
 NO_CONTACT_NOTE = "needs human review — {fit} fit but no contact info on file, search required"
@@ -1027,6 +1032,7 @@ def match_level(fit_score: float) -> str:
 def build_handoff(company: dict, record: dict) -> dict:
     """One Agent-3 record from a scored company and its evaluation-log entry.
 
+    ``company_id`` is the dataset id Agent 3's contact research keys on.
     ``reason`` is the LLM's own sentence about the company as a buyer.
     ``email`` is the address on file when there is one; otherwise the
     ``NO_CONTACT_NOTE`` string naming the fit band ("high" / "medium" /
@@ -1035,6 +1041,7 @@ def build_handoff(company: dict, record: dict) -> dict:
     level = match_level(record["fit_score"])
     email = str(company.get("email") or "").strip()
     return {
+        "company_id": company.get("company_id"),
         "company_name": company.get("company_name"),
         "fit_score": round(record["fit_score"], 2),
         "match_level": level,
@@ -1129,22 +1136,26 @@ def _not_evaluated_log_entry(company, icp: ICPProfile) -> dict:
 
 
 def shortlist_key(record: dict) -> tuple:
-    """Step 4 sort key (ascending) for a gate survivor's log record, in pre-filter priority order.
+    """Step 3 sort key (ascending) for a gate survivor's log record.
 
     industry_score descending first (exact 1.0 above adjacent 0.5 above any
-    weaker relation), then revenue_sar descending as the tie-breaker only,
-    then embedding_score (business description), then company_id - so the
-    cutoff never depends on input order. Revenue never outranks a stronger
-    industry match: a giant with a distant relation cannot push out a smaller
-    exact match. Public so the demo ranks its "nearest misses" the same way.
+    weaker relation), then ``pre_filter_score`` descending - within an
+    industry tie that is ``0.30*revenue_score + 0.40*embedding_score``, so
+    revenue and description similarity trade off instead of revenue deciding
+    alone: a low-tier specialist whose description matches strongly can
+    outrank a top-tier giant whose description does not. Then revenue_sar
+    descending (only on an exact blend tie), then company_id - so the cutoff
+    never depends on input order. Revenue never outranks a stronger industry
+    match: a giant with a distant relation cannot push out a smaller exact
+    match. Public so the demo ranks its "nearest misses" the same way.
     """
     revenue = record.get("revenue_sar")
     if revenue is None:
         revenue = -1.0
     return (
         -(record.get("industry_score") or 0.0),
+        -(record.get("pre_filter_score") or 0.0),
         -revenue,
-        -(record.get("embedding_score") or 0.0),
         str(record["company_id"]),
     )
 
@@ -1183,17 +1194,18 @@ def rank_prospects(
     reach the industry / revenue / embedding terms or the LLM. Leave it None
     when Agent 1 has already filtered the batch by city.
 
-    Stage 1 is a sequential hard-cut pre-filter with no API calls, not a
-    blended score: Step 2 keeps only companies with an industry match (exact,
-    adjacent or fuzzy; ``industry_score > 0``), Step 3 keeps only revenue tiers
-    other than "low"/missing, and Step 4 - only if more than
-    ``prefilter_top_n`` survive - keeps the top ``prefilter_top_n`` ranked by
-    industry_score (exact match first), then revenue_sar as the tie-breaker
-    (then embedding_score, then company_id) - the pre-filter priority order
-    location -> industry -> revenue -> description. A company failing a
-    gate never reaches the LLM, whatever its description similarity;
-    ``pre_filter_cut`` on its log entry says which gate ("industry",
-    "revenue" or "rank"). Stage 2 sends only the survivors to the LLM for
+    Stage 1 is a pre-filter with no API calls: Step 2 keeps only companies
+    with an industry match (exact, adjacent or fuzzy; ``industry_score > 0``)
+    - a hard gate - and Step 3, only if more than ``prefilter_top_n``
+    survive, keeps the top ``prefilter_top_n`` ranked by industry_score
+    (exact match first), then ``pre_filter_score`` as the tie-breaker (within
+    an industry tie: 0.30*revenue_score + 0.40*embedding_score), then
+    revenue_sar, then company_id. Revenue is not a gate: a "low" or missing
+    tier only lowers revenue_score, so a small specialist with a strong
+    description stays eligible and can outrank a bigger, weaker match. A
+    company failing the industry gate never reaches the LLM, whatever its
+    description similarity; ``pre_filter_cut`` on its log entry says what
+    cut it ("industry" or "rank"). Stage 2 sends only the survivors to the LLM for
     the description score and computes the final fit_score. A 500-row
     dataset therefore costs at most ``prefilter_top_n`` (+1) API calls. If
     nothing survives the gates, Stage 2 is skipped outright (no scoring
@@ -1341,13 +1353,13 @@ def rank_prospects(
         candidates.append((company, record))
 
     # ----------------------------------------------------------------- #
-    # Steps 2-4 — sequential hard gates, then rank survivors by
-    # industry_score (exact first) with revenue_sar as the tie-breaker.
-    # Pass/fail per step: a company failing a gate never reaches the LLM,
-    # whatever its description similarity. pre_filter_score is audit-only.
+    # Step 2 — the industry hard gate; then Step 3 ranks survivors by
+    # industry_score (exact first) with pre_filter_score as the tie-breaker.
+    # A company failing the gate never reaches the LLM, whatever its
+    # description similarity. Revenue is NOT a gate: a low or missing tier
+    # only lowers revenue_score, in the Step 3 blend and in fit_score.
     # ----------------------------------------------------------------- #
     industry_cut: list[tuple[dict, dict]] = []
-    revenue_cut: list[tuple[dict, dict]] = []
     survivors: list[tuple[dict, dict]] = []
     # Only an inference OUTAGE ("llm_failed") reaches here with no target
     # industries - an empty successful answer raised ClarificationNeeded
@@ -1356,14 +1368,14 @@ def rank_prospects(
     industry_gate_active = bool(icp.industries)
     if not industry_gate_active:
         logger.warning(
-            "Step 2 industry gate skipped: no target industries (%s); every candidate passes to the revenue gate",
+            "Step 2 industry gate skipped: no target industries (%s); every candidate passes to the Step 3 cap",
             icp.industry_inference_source,
         )
     for company, record in candidates:
         if not industry_gate_active:
             record["reasoning"] = record["reasoning"] + [
                 f"pre-filter: Step 2 industry gate skipped - no target industries "
-                f"({icp.industry_inference_source}); passed through to the revenue gate"
+                f"({icp.industry_inference_source}); passed through to the Step 3 cap"
             ]
         industry_passes = (
             record["industry_score"] > INDUSTRY_NO_MATCH_SCORE
@@ -1377,13 +1389,6 @@ def rank_prospects(
                 f"against {icp.industries}; no LLM call"
             ]
             industry_cut.append((company, record))
-        elif record["revenue_tier"] in PREFILTER_REVENUE_CUT_TIERS:
-            record["pre_filter_cut"] = "revenue"
-            record["reasoning"] = record["reasoning"] + [
-                f"pre-filtered: Step 3 revenue gate failed - {record['revenue_tier']} tier "
-                f"(cut tiers: {', '.join(PREFILTER_REVENUE_CUT_TIERS)}); no LLM call"
-            ]
-            revenue_cut.append((company, record))
         else:
             survivors.append((company, record))
 
@@ -1393,23 +1398,22 @@ def rank_prospects(
     capped = len(survivors) > prefilter_top_n
     for rank, (_, record) in enumerate(shortlist, start=1):
         record["reasoning"] = record["reasoning"] + [
-            f"pre-filter: passed industry + revenue gates; ranked #{rank} of {len(survivors)} survivors "
-            f"by industry_score, then revenue_sar"
+            f"pre-filter: passed the industry gate; ranked #{rank} of {len(survivors)} survivors "
+            f"by industry_score, then pre_filter_score ({record['revenue_tier']} revenue tier scored, not cut)"
             + (f" (top {prefilter_top_n})" if capped else " (all survivors go to the LLM)")
         ]
     for rank, (_, record) in enumerate(rank_cut, start=prefilter_top_n + 1):
         record["pre_filter_cut"] = "rank"
         record["reasoning"] = record["reasoning"] + [
-            f"pre-filtered: passed industry + revenue gates but ranked #{rank} of {len(survivors)} survivors "
-            f"by industry_score, then revenue_sar, outside the top {prefilter_top_n}; no LLM call"
+            f"pre-filtered: passed the industry gate but ranked #{rank} of {len(survivors)} survivors "
+            f"by industry_score, then pre_filter_score, outside the top {prefilter_top_n}; no LLM call"
         ]
-    pre_filtered = industry_cut + revenue_cut + rank_cut
+    pre_filtered = industry_cut + rank_cut
 
     logger.info(
-        "pre-filter gates: %d candidates -> %d pass industry -> %d pass revenue -> %d shortlisted "
+        "pre-filter: %d candidates -> %d pass the industry gate -> %d shortlisted "
         "for %s (target industries: %s)",
         len(candidates),
-        len(candidates) - len(industry_cut),
         len(survivors),
         len(shortlist),
         OPENAI_MODEL,
@@ -1522,7 +1526,7 @@ def summarize_funnel(evaluation_log: list, target_location: Optional[str] = None
     demo both read their funnel from this one place.
 
     ``status`` is ``STATUS_OK`` when at least one company survived the hard
-    gates (location -> industry -> revenue); ``STATUS_NEEDS_CLARIFICATION``
+    gates (location -> industry); ``STATUS_NEEDS_CLARIFICATION``
     when the run stopped at Step 0 with every company "not-evaluated"
     (``prompt_for_user`` then carries the question to ask); else
     ``STATUS_NO_MATCHES`` with a one-sentence ``reason``. No matches is a
@@ -1539,8 +1543,8 @@ def summarize_funnel(evaluation_log: list, target_location: Optional[str] = None
     not_evaluated = stages["not-evaluated"]
     in_location = loaded - stages["location-filtered"]
     candidates = in_location - stages["skipped"] - not_evaluated
-    industry_pass = candidates - cuts["industry"]
-    survivors = industry_pass - cuts["revenue"]
+    # Revenue is not a gate, so everyone past the industry gate is a survivor.
+    survivors = candidates - cuts["industry"]
     shortlisted = survivors - cuts["rank"]
     scored = stages["scored"]
 
@@ -1552,11 +1556,10 @@ def summarize_funnel(evaluation_log: list, target_location: Optional[str] = None
     if target:
         steps.append(f"{in_location} in {target}")
     steps.append(
-        f"{industry_pass} with industry match"
+        f"{survivors} with industry match"
         if industries
-        else f"{industry_pass} past the industry gate (skipped: no target industries)"
+        else f"{survivors} past the industry gate (skipped: no target industries)"
     )
-    steps.append(f"{survivors} passing revenue tier")
     steps.append(f"{scored} scored" + (f" (capped at {shortlisted})" if cuts["rank"] else ""))
 
     reason, prompt_for_user = None, None
@@ -1569,10 +1572,9 @@ def summarize_funnel(evaluation_log: list, target_location: Optional[str] = None
     elif survivors == 0:
         where = f" in {target}" if target else ""
         reason = (
-            f"No companies found{where} matching {', '.join(industries)} with a sufficient revenue tier."
+            f"No companies found{where} matching {', '.join(industries)}."
             if industries
-            else f"No companies found{where} with a sufficient revenue tier "
-            "(the industry gate was skipped: no target industries)."
+            else f"No companies found{where} (the industry gate was skipped: no target industries)."
         )
 
     if not_evaluated:
@@ -1595,8 +1597,7 @@ def summarize_funnel(evaluation_log: list, target_location: Optional[str] = None
         "not_evaluated": not_evaluated,
         "candidates": candidates,
         "industry_cut": cuts["industry"],
-        "industry_pass": industry_pass,
-        "revenue_cut": cuts["revenue"],
+        "industry_pass": survivors,  # kept as an alias: no revenue gate sits between the two any more
         "survivors": survivors,
         "rank_cut": cuts["rank"],
         "shortlisted": shortlisted,

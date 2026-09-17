@@ -38,22 +38,23 @@ REVENUE_TIERS: list[tuple[float, float, str]] = [
 REVENUE_MISSING_SCORE = 0.0
 
 # --------------------------------------------------------------------------- #
-# Stage 1 pre-filter gates — sequential HARD CUTS, applied in this order:
+# Stage 1 pre-filter — two HARD gates, then a cap, applied in this order:
 #   1. location == target_location (case-insensitive; optional, see rank_prospects)
 #   2. industry_score > 0 and >= PREFILTER_MIN_INDUSTRY_SCORE (exact, adjacent or fuzzy match)
-#   3. revenue tier not in PREFILTER_REVENUE_CUT_TIERS
-#   4. if more than LLM_PREFILTER_TOP_N survive, the top N by industry_score
-#      (exact match first), then revenue_sar as the tie-breaker only
-# None of these are weights: a company failing a gate never reaches the LLM,
-# however strong its description similarity. pre_filter_score is still
-# recorded for the audit trail but does not decide the shortlist.
+#   3. if more than LLM_PREFILTER_TOP_N survive, the top N by industry_score
+#      (exact match first), then pre_filter_score as the tie-breaker (within an
+#      industry tie: 0.30*revenue_score + 0.40*embedding_score), then revenue_sar
+# The two gates are not weights: a company failing one never reaches the LLM,
+# however strong its description similarity. Revenue is deliberately NOT a
+# gate: a "low" or missing tier only lowers revenue_score (REVENUE_TIERS /
+# REVENUE_MISSING_SCORE) in the Step 3 blend and the final fit formula, so a
+# small specialist with a strong description stays eligible for the LLM.
 # --------------------------------------------------------------------------- #
 # Step 2 passes when industry_score > INDUSTRY_NO_MATCH_SCORE (any exact, adjacent
 # or fuzzy match) AND industry_score >= PREFILTER_MIN_INDUSTRY_SCORE. The default
 # lets every positive match through; set it to INDUSTRY_ADJACENT_SCORE to cut
 # fuzzy partial matches (scores between 0 and 0.5) and keep exact/adjacent only.
 PREFILTER_MIN_INDUSTRY_SCORE = INDUSTRY_NO_MATCH_SCORE
-PREFILTER_REVENUE_CUT_TIERS = ("low", "missing")  # "missing" = absent, non-numeric or negative
 
 # --------------------------------------------------------------------------- #
 # Embedding score — cosine similarity normalisation (fixed scale, not dynamic
@@ -95,9 +96,9 @@ EMBEDDING_BATCH_SIZE = 64
 # --------------------------------------------------------------------------- #
 OPENAI_MODEL = "gpt-5.6-luna"
 
-# Step 4 cap: if more than this many companies survive the gates, only the
-# top N by industry_score (exact match first), then revenue_sar, are sent
-# to the LLM. This is the cost guard: a 500-row dataset costs at most 20
+# Step 3 cap: if more than this many companies survive the gates, only the
+# top N by industry_score (exact match first), then pre_filter_score (the
+# revenue + description blend), are sent to the LLM. This is the cost guard: a 500-row dataset costs at most 20
 # API calls, not 500.
 LLM_PREFILTER_TOP_N = 20
 

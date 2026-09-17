@@ -20,8 +20,9 @@ Requires ``SILAH_OPENAI_API_KEY`` in the environment (loaded from ``.env``).
 
 Two output channels, kept separate:
 
-* ``companies`` — the Agent-3 contract: exactly ``company_name``,
-  ``fit_score``, ``match_level``, ``reason`` and ``email`` per company.
+* ``companies`` — the Agent-3 contract: exactly ``company_id``,
+  ``company_name``, ``fit_score``, ``match_level``, ``reason`` and ``email``
+  per company.
 * ``evaluation_log``   — the full per-company scoring audit trail (also
   written to ``agent2_scores_log.jsonl``), for developers.
 
@@ -73,7 +74,7 @@ def qualify_prospects(
 
     Returns a dict with:
       - ``status``: "ok", or "no_matches" when nothing survived the hard gates
-        (location -> industry -> revenue). That is a valid outcome, not an
+        (location -> industry). That is a valid outcome, not an
         error: no LLM scoring call is made, ``companies`` is empty,
         ``reason`` says why in one sentence and the log is still written like
         any other run. "needs_clarification" when Step 0 could not infer any
@@ -86,10 +87,11 @@ def qualify_prospects(
       - ``prompt_for_user``: the clarification question when ``status`` is
         "needs_clarification", else None.
       - ``funnel_summary``: the per-stage counts as one line, e.g.
-        "500 loaded -> 213 in Riyadh -> 40 with industry match -> 31 passing
-        revenue tier -> 20 scored (capped at 20)".
-      - ``companies``: the top-N for Agent 3, each exactly ``{company_name,
-        fit_score, match_level, reason, email}`` (``scoring.build_handoff``).
+        "500 loaded -> 213 in Riyadh -> 92 with industry match -> 20 scored
+        (capped at 20)".
+      - ``companies``: the top-N for Agent 3, each exactly ``{company_id,
+        company_name, fit_score, match_level, reason, email}``
+        (``scoring.build_handoff``).
       - ``evaluation_log``: full per-company audit trail (scores + reasoning
         + selected flag), also persisted to ``log_path`` as JSONL.
       - ``icp_industries`` / ``industry_inference_source``: the target

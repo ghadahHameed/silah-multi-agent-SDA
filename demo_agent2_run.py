@@ -12,7 +12,7 @@ section prints the exact JSON Agent 3 receives.
 The top-N prompt (how many of the scored companies go to Agent 3) accepts
 1-5 and defaults to 3. It is separate from ``LLM_PREFILTER_TOP_N``, the cap
 on how many gate survivors get *scored* (at most 20, fewer if fewer survive).
-A run where nothing survives the three gates prints a plain "no matches"
+A run where nothing survives the two gates prints a plain "no matches"
 message instead of empty sections; that is a valid outcome, not an error.
 
 If Step 0 cannot infer any target industry from the product text, the demo
@@ -124,24 +124,24 @@ def _prompt_top_n() -> int:
 
 
 def _print_pre_filtered(
-    pre_filtered: list, industry_cut: list, revenue_cut: list, rank_cut: list, survivors: int
+    pre_filtered: list, industry_cut: list, rank_cut: list, survivors: int
 ) -> None:
     cap = LLM_PREFILTER_TOP_N
     print(
         f"\n{len(pre_filtered)} PRE-FILTERED before the LLM step "
-        f"({len(industry_cut)} failed the industry gate, {len(revenue_cut)} failed the revenue gate, "
-        f"{len(rank_cut)} passed both but missed the top {cap} on industry_score, then revenue_sar)"
+        f"({len(industry_cut)} failed the industry gate, "
+        f"{len(rank_cut)} passed it but missed the top {cap} on industry_score, then pre_filter_score)"
     )
-    nearest = sorted(rank_cut, key=shortlist_key)[:3]  # the same Step 4 order scoring.py used
+    nearest = sorted(rank_cut, key=shortlist_key)[:3]  # the same Step 3 order scoring.py used
     if nearest:
-        print(f"  {len(nearest)} nearest misses (best industry_score, then revenue_sar, among those cut at Step 4):")
+        print(f"  {len(nearest)} nearest misses (best industry_score, then pre_filter_score, among those cut at Step 3):")
         for entry in nearest:
             _print_breakdown(entry)
             _print_reasoning(entry)
     elif survivors:
-        print("  (nobody was cut at Step 4: every company passing the gates went to the LLM)")
+        print("  (nobody was cut at Step 3: every company passing the gates went to the LLM)")
     else:
-        print("  (nobody reached Step 4: no company passed both the industry and revenue gates)")
+        print("  (nobody reached Step 3: no company passed the industry gate)")
 
 
 def _print_skipped(skipped: list) -> None:
@@ -209,18 +209,19 @@ def _run_once(companies: list) -> None:
     skipped = [entry for entry in evaluation_log if entry["stage"] == "skipped"]
     fallbacks = sum(1 for entry in scored if entry["description_score_source"] == "embedding_fallback")
 
-    # Steps 2-4 are sequential hard cuts; pre_filter_cut on each entry says
-    # which gate cut it (industry / revenue / rank) or None if it reached the LLM.
+    # Step 2 is a hard cut and Step 3 a cap; pre_filter_cut on each entry says
+    # which one cut it (industry / rank) or None if it reached the LLM. Revenue
+    # is not a gate: it only feeds revenue_score.
     industry_cut = [entry for entry in pre_filtered if entry.get("pre_filter_cut") == "industry"]
-    revenue_cut = [entry for entry in pre_filtered if entry.get("pre_filter_cut") == "revenue"]
     rank_cut = [entry for entry in pre_filtered if entry.get("pre_filter_cut") == "rank"]
     # The per-stage counts come from the same helper qualify_prospects uses
     # for its funnel_summary, so the demo and the agent can never disagree.
     summary = summarize_funnel(evaluation_log, target_location=target_location)
-    industry_pass, survivors = summary["industry_pass"], summary["survivors"]
+    survivors = summary["survivors"]
     cap = LLM_PREFILTER_TOP_N
-    step4 = (
-        f"top {cap} by industry_score (exact match first), then revenue_sar as tie-breaker ({survivors} > {cap})"
+    step3 = (
+        f"top {cap} by industry_score (exact match first), then pre_filter_score "
+        f"(revenue + description blend) as tie-breaker ({survivors} > {cap})"
         if survivors > cap
         else f"all {survivors} go to the LLM ({survivors} <= {cap}, no ranking needed)"
     )
@@ -237,16 +238,16 @@ def _run_once(companies: list) -> None:
         )
     funnel = (
         f"Funnel: {len(companies)} loaded -> {summary['in_location']} in {target_location} "
-        f"-> {industry_pass} with industry match (exact or adjacent) -> {survivors} passing revenue tier "
-        f"-> {step4} -> {len(scored)} scored by {OPENAI_MODEL}"
+        f"-> {survivors} with industry match (exact or adjacent) "
+        f"-> {step3} -> {len(scored)} scored by {OPENAI_MODEL}"
     )
     if fallbacks:
         funnel += f" ({fallbacks} via embedding fallback)"
     print(funnel)
     print(
-        f"  Each step is a hard cut: {summary['location_filtered']} outside {target_location}, "
-        f"{len(industry_cut)} with no industry match, {len(revenue_cut)} in the low/missing revenue tier, "
-        f"{len(rank_cut)} passed both gates but ranked outside the top {cap} by industry_score, then revenue_sar."
+        f"  Location and industry are hard cuts: {summary['location_filtered']} outside {target_location}, "
+        f"{len(industry_cut)} with no industry match; {len(rank_cut)} passed both but ranked outside the top {cap} "
+        f"by industry_score, then pre_filter_score. Revenue is not a gate; it only lowers revenue_score."
     )
 
     if summary["status"] == STATUS_NO_MATCHES:
@@ -255,11 +256,11 @@ def _run_once(companies: list) -> None:
         # product can genuinely have no fit in a city), not an error: the
         # funnel above and the cut counts below are the audit trail.
         print()
-        print("No companies matched all three filters (location, industry, revenue) for this product.")
+        print("No companies matched the location and industry filters for this product.")
         print("Try a different city, or the product description may need broader target industries.")
         print(f"  {summary['reason']}")
         print("  No LLM scoring calls were made: there was nothing to score.")
-        _print_pre_filtered(pre_filtered, industry_cut, revenue_cut, rank_cut, survivors)
+        _print_pre_filtered(pre_filtered, industry_cut, rank_cut, survivors)
         _print_skipped(skipped)
         return
 
@@ -290,7 +291,7 @@ def _run_once(companies: list) -> None:
         _print_breakdown(entry)
         _print_reasoning(entry)
 
-    _print_pre_filtered(pre_filtered, industry_cut, revenue_cut, rank_cut, survivors)
+    _print_pre_filtered(pre_filtered, industry_cut, rank_cut, survivors)
     _print_skipped(skipped)
 
 

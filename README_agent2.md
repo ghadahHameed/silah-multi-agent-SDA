@@ -39,9 +39,9 @@ fit_score = 0.30 × industry_score
 product description
       ↓  Step 0 — infer target industries + buyer profile, 1 LLM call per run
 500 companies
-      ↓  Stage 1 — sequential hard gates, 0 API calls:
-         location (case-insensitive) → industry match (exact or adjacent) → revenue tier mid/top
-survivors, ranked by industry_score then revenue_sar — top 20 only if more than 20 survive
+      ↓  Stage 1 — hard gates + a cap, 0 API calls:
+         location (case-insensitive) → industry match (exact or adjacent)
+survivors, ranked by industry_score then pre_filter_score (revenue + description) — top 20 only if more than 20 survive
       ↓  Stage 2 — 1 LLM call each → description_score → fit_score
 top N → Agent 3
 ```
@@ -79,7 +79,7 @@ different situation from an outage and is kept apart from it: `industry_inferenc
 gate runs, `qualify_prospects` returns `status: "needs_clarification"` with a `reason` and a
 `prompt_for_user` (*"…Could you clarify who the typical buyer is?…"*), and every company is
 logged as `stage: "not-evaluated"` with every score `null`. Running the gates on an empty list
-would silently turn Step 2 into a pass-through — the whole city reaches the revenue gate and
+would silently turn Step 2 into a pass-through — the whole city reaches the Step 3 cap and
 the twenty largest companies get scored on size alone — which is exactly what this prevents.
 The caller appends the answer to the description (the demo uses *"…. Typical buyer: …"*) and
 calls again; the demo asks once and, if the list is still empty, stops with a clear message
@@ -114,17 +114,25 @@ Runs on every company, locally, with no network calls. It is a **sequential hard
 not a blended score — a company that fails a step never reaches the LLM, however strong
 its description similarity:
 
-| Step | Gate | Passes when |
+| Step | Type | Passes when |
 |---|---|---|
-| 1 | Location (optional, `target_location`) | `location` equals the target, case-insensitive |
-| 2 | Industry | `industry_score > 0` — exact (1.0), adjacent (0.5) or fuzzy match against any target industry (`industry_lookup.industry_similarity`, see below) |
-| 3 | Revenue tier | tier is `mid` or `top` (`scoring_config.REVENUE_TIERS`); `low`, missing, non-numeric or negative revenue is cut |
-| 4 | Cap | only if more than `LLM_PREFILTER_TOP_N` (default **20**) survive: rank by `industry_score` descending (exact 1.0 above adjacent 0.5 above weaker relations), then `revenue_sar` descending as the tie-breaker only, then `embedding_score`, then `company_id`; the top 20 go to the LLM. If 20 or fewer survive, all of them go. |
+| 1 | Hard gate (optional, `target_location`) | `location` equals the target, case-insensitive |
+| 2 | Hard gate | Industry: `industry_score > 0` — exact (1.0), adjacent (0.5) or fuzzy match against any target industry (`industry_lookup.industry_similarity`, see below) |
+| 3 | Cap | only if more than `LLM_PREFILTER_TOP_N` (default **20**) survive: rank by `industry_score` descending (exact 1.0 above adjacent 0.5 above weaker relations), then `pre_filter_score` descending as the tie-breaker (within an industry tie that reduces to `0.30*revenue_score + 0.40*embedding_score`), then `revenue_sar`, then `company_id`; the top 20 go to the LLM. If 20 or fewer survive, all of them go. |
 
-Step 4 follows the pre-filter priority order — location → industry → revenue → description — so
+**Revenue is not a gate.** `score_revenue` only sets `revenue_score` (`scoring_config.REVENUE_TIERS`);
+a `low`, missing, non-numeric or negative revenue no longer excludes a company — it lowers
+`revenue_score` (and so `pre_filter_score` and the final `fit_score`) at its usual 0.30 weight, the
+same way a weak industry or description match lowers its own term. This means a small,
+highly-specialized company with strong industry and description matches can still reach Stage 2 and
+rank competitively, instead of being excluded outright for its size. Only the two gates above —
+location and industry — are pass/fail.
+
+Step 3 follows the pre-filter priority order — location → industry → (revenue + description) — so
 a smaller exact-industry match is shortlisted ahead of a giant company with only a distant
-relation (0.25); revenue never outranks a stronger industry match. The gate thresholds
-live in `scoring_config.PREFILTER_MIN_INDUSTRY_SCORE` / `PREFILTER_REVENUE_CUT_TIERS`. If Step 0's
+relation (0.25); a strong industry match with weaker revenue is not automatically beaten by a
+weaker industry match with stronger revenue, because industry_score is compared first. The gate
+threshold lives in `scoring_config.PREFILTER_MIN_INDUSTRY_SCORE`. If Step 0's
 call *failed* (`"llm_failed"`), Step 2 is skipped rather than cutting every company — the log and
 each reasoning trace say so — and Steps 3–4 still apply. If the call succeeded but inferred
 nothing (`"llm_empty"`), the gates do not run at all: see *needs_clarification* under Step 0.
@@ -135,7 +143,7 @@ no API call), `embedding_score` (that cosine on the fixed scale `sim ≤ 0.20 �
 `sim ≥ 0.60 → 1.0`, linear between) and `pre_filter_score`
 (`0.30 × industry + 0.30 × revenue + 0.40 × embedding`) are still recorded for every company,
 including the ones cut. `pre_filter_score` is **audit-only** — it does not decide the
-shortlist. `embedding_score` is the last Step 4 tie-breaker (after industry and revenue) and the
+shortlist. `embedding_score` feeds `pre_filter_score`, the Step 3 tie-breaker (after industry_score), and the
 Stage 2 fallback if the LLM call fails. `pre_filter_cut` names the gate that cut a company: `industry`, `revenue`, `rank`
 (passed both gates, outside the top 20) or `null` (shortlisted). The reasoning trace says
 which text the embedding was compared against.
@@ -260,9 +268,10 @@ the full scoring audit trail for developers (`evaluation_log`):
 {
   "status": "ok",
   "reason": null,
-  "funnel_summary": "500 loaded -> 213 in Riyadh -> 40 with industry match -> 31 passing revenue tier -> 20 scored (capped at 20)",
+  "funnel_summary": "500 loaded -> 213 in Riyadh -> 92 with industry match -> 20 scored (capped at 20)",
   "companies": [
     {
+      "company_id": "SA-003",
       "company_name": "solutions by stc",
       "fit_score": 0.94,
       "match_level": "high match",
@@ -327,10 +336,11 @@ the full scoring audit trail for developers (`evaluation_log`):
 ### What Agent 3 receives — the output contract
 
 `companies` is the authoritative handoff (`rank_prospects` returns exactly this list; `qualify_prospects`
-wraps it as shown above). Each entry has **exactly these five fields** and nothing else:
+wraps it as shown above). Each entry has **exactly these six fields** and nothing else:
 
 | Field | Value |
 |---|---|
+| `company_id` | as loaded from the dataset, so Agent 3's contact research can key on it |
 | `company_name` | as loaded from the dataset |
 | `fit_score` | the blended score above, rounded to 2 decimals |
 | `match_level` | `"high match"` if `fit_score` ≥ 0.7, `"medium match"` if 0.4 ≤ `fit_score` < 0.7, `"low match"` below 0.4 (`scoring_config.MATCH_LEVELS`) |
@@ -339,6 +349,7 @@ wraps it as shown above). Each entry has **exactly these five fields** and nothi
 
 ```json
 {
+  "company_id": "SA-041",
   "company_name": "Alinma Bank",
   "fit_score": 0.66,
   "match_level": "medium match",
@@ -362,10 +373,10 @@ is `null`, see *needs_clarification*) or `"skipped"` (unusable record). Nothing 
 
 `status` is `"ok"`, `"no_matches"`, `"needs_clarification"` or `"empty_dataset"`; `prompt_for_user`
 is set only for `"needs_clarification"`. **No matches is a valid outcome, not an
-error.** When nothing survives the three hard gates (location → industry → revenue) — a real
+error.** When nothing survives the two hard gates (location → industry) — a real
 product can genuinely have no fit in a city — Stage 2 is skipped (no LLM scoring call),
 `companies` is empty, `reason` says why in one sentence (e.g. *"No companies found in
-Riyadh matching Gaming with a sufficient revenue tier."*) and the JSONL log is still written
+Riyadh matching Gaming."*) and the JSONL log is still written
 like any other run, with every company and the gate that cut it. `funnel_summary` is the
 per-stage count on one line. `scoring.summarize_funnel` derives all three from the evaluation
 log; the interactive demo reads its funnel from the same helper.
@@ -385,8 +396,8 @@ variable, to print a Reason → Act → Observe trace per company:
 ```
 
 The last two lines only appear for shortlisted companies. Everyone else ends with
-`pre-filtered: Step 2 industry gate failed ...`, `pre-filtered: Step 3 revenue gate failed ...` or
-`pre-filtered: passed industry + revenue gates but ranked #k of N survivors by industry_score, then revenue_sar, outside the top 20; no LLM call`. When no
+`pre-filtered: Step 2 industry gate failed ...` or
+`pre-filtered: passed the industry gate but ranked #k of N survivors by industry_score, then pre_filter_score, outside the top 20; no LLM call`. When no
 buyer profile was available, the embedding line reads `vs product description` instead.
 
 ## Robustness
@@ -408,7 +419,7 @@ buyer profile was available, the embedding line reads `vs product description` i
   score rather than failing.
 - Both LLM results are cached for the process — the ICP per product description, scores
   per `(product_description, company_id)` — so a re-run makes no new API calls.
-- Zero survivors is handled explicitly: if no company passes location → industry → revenue,
+- Zero survivors is handled explicitly: if no company passes location → industry,
   Stage 2 is skipped (no LLM scoring call), `qualify_prospects` returns `status: "no_matches"`
   with a `reason` and `funnel_summary`, and the log is written as usual. An expected outcome,
   not an error.

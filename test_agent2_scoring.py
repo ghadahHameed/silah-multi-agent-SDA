@@ -468,9 +468,10 @@ def test_rank_prospects_batch_with_broken_records():
     assert [c["company_name"] for c in handoff] == ["Great Bank", "Ok Fintech"]
     assert [c["match_level"] for c in handoff] == ["high match", "medium match"]  # 1.00 and 0.68
 
-    # Handoff objects carry exactly the approved contract - no ids, component
-    # scores or reasoning trace (those stay in evaluation_log).
-    assert set(handoff[0].keys()) == {"company_name", "fit_score", "match_level", "reason", "email"}
+    # Handoff objects carry exactly the approved contract - company_id plus the
+    # five fields Agent 3 uses; component scores and the reasoning trace stay
+    # in evaluation_log only.
+    assert set(handoff[0].keys()) == {"company_id", "company_name", "fit_score", "match_level", "reason", "email"}
     assert handoff[0]["email"] == "needs human review — high fit but no contact info on file, search required"
 
     # Every company — including the broken ones — is visible in the evaluation
@@ -481,9 +482,14 @@ def test_rank_prospects_batch_with_broken_records():
     broken_1 = next(e for e in evaluation_log if e["company_id"] == "BROKEN-1")
     assert broken_1["revenue_score"] == 0.0
     assert broken_1["revenue_tier"] == "missing"
-    assert broken_1["stage"] == "pre-filtered"  # Step 3 revenue gate: missing revenue never reaches the LLM
-    assert broken_1["pre_filter_cut"] == "revenue"
-    assert broken_1["description_score"] is None
+    # Missing revenue is no longer a gate: the industry still matches (Banking),
+    # so it reaches Stage 2 - but its empty business_description means no LLM
+    # comparison is possible, so it falls back to embedding (also 0.0 on empty
+    # text) and its resulting fit_score is too low to make the top_n=2 handoff.
+    assert broken_1["stage"] == "scored"
+    assert broken_1["pre_filter_cut"] is None
+    assert broken_1["description_score"] == 0.0
+    assert broken_1["description_score_source"] == "embedding_fallback"
     assert broken_1["selected"] is False
 
     broken_2 = next(e for e in evaluation_log if e["company_id"] == "BROKEN-2")
@@ -870,7 +876,7 @@ def test_qualify_prospects_selects_only_from_fully_scored_records(tmp_path):
     )
 
     assert len(result["companies"]) == 3
-    assert set(result["companies"][0]) == {"company_name", "fit_score", "match_level", "reason", "email"}
+    assert set(result["companies"][0]) == {"company_id", "company_name", "fit_score", "match_level", "reason", "email"}
     assert {entry["stage"] for entry in result["evaluation_log"]} == {"scored", "pre-filtered"}
     # The selection never lands on a pre-filtered record, which has no fit_score to compare.
     assert result["selected"]["stage"] == "scored"
@@ -1189,7 +1195,9 @@ def test_step4_uses_revenue_as_tiebreak_within_the_same_industry_score(monkeypat
     assert _step4_rank(by_id["SA-024"]) == 1  # largest revenue ranks first among equals
 
 
-def test_low_or_missing_revenue_tier_never_reaches_the_llm(monkeypatch):
+def test_every_revenue_tier_reaches_the_llm_when_industry_matches(monkeypatch):
+    """Revenue is a score, not a gate: low/missing revenue no longer excludes a company
+    outright, as long as the industry gate passes and there is room under the Step 3 cap."""
     calls = []
     monkeypatch.setattr(scoring, "_call_llm", _counting_llm(calls))
     low = _company(1, "Banking", 50_000_000, "Bank cyber training.")  # below the 100M mid threshold
@@ -1206,13 +1214,41 @@ def test_low_or_missing_revenue_tier_never_reaches_the_llm(monkeypatch):
     )
 
     by_id = {entry["company_id"]: entry for entry in evaluation_log}
-    assert by_id["SA-003"]["stage"] == "scored" and by_id["SA-003"]["revenue_tier"] == "mid"
-    assert by_id["SA-004"]["stage"] == "scored" and by_id["SA-004"]["revenue_tier"] == "top"
-    assert by_id["SA-001"]["stage"] == "pre-filtered" and by_id["SA-001"]["pre_filter_cut"] == "revenue"
-    assert by_id["SA-001"]["revenue_tier"] == "low"
-    assert by_id["SA-002"]["stage"] == "pre-filtered" and by_id["SA-002"]["pre_filter_cut"] == "revenue"
-    assert by_id["SA-002"]["revenue_tier"] == "missing"
-    assert len(calls) == 2
+    for company_id, tier in (("SA-001", "low"), ("SA-002", "missing"), ("SA-003", "mid"), ("SA-004", "top")):
+        assert by_id[company_id]["stage"] == "scored" and by_id[company_id]["revenue_tier"] == tier
+        assert by_id[company_id]["pre_filter_cut"] is None
+    assert len(calls) == 4  # nobody was cut before the LLM; revenue only shaped fit_score
+    # revenue_score still feeds the final fit_score at its usual weight -- it
+    # just no longer decides who is even eligible for that score.
+    assert by_id["SA-001"]["revenue_score"] == 0.3 and by_id["SA-002"]["revenue_score"] == 0.0
+    assert by_id["SA-003"]["revenue_score"] == 0.6 and by_id["SA-004"]["revenue_score"] == 1.0
+    assert by_id["SA-004"]["fit_score"] > by_id["SA-001"]["fit_score"]  # same industry/description, more revenue wins the tie
+
+
+def test_strong_industry_and_description_beats_weak_revenue_at_the_step3_cap(monkeypatch):
+    """A specialist with low revenue but a strong description outranks a bigger,
+    less-specific competitor for a shortlist slot at the Step 3 cap."""
+    monkeypatch.setattr(scoring, "_call_llm", lambda p, b: {"description_score": 0.9, "reasoning": "r"})
+    # Same exact industry match and same revenue tier ("low") for both, so the
+    # only thing that can separate them at Step 3 is the embedding_score half
+    # of pre_filter_score, driven by description similarity to the ICP text.
+    specialist = _company(1, "Banking", 50_000_000, "Bank cyber phishing training.")  # near-identical text
+    generic = _company(2, "Banking", 50_000_000, "Farm dates retail shop.")  # unrelated text
+
+    evaluation_log = []
+    handoff = rank_prospects(
+        [generic, specialist],
+        "Bank cyber phishing training.",
+        icp_industries=["Banking"],
+        evaluation_log=evaluation_log,
+        prefilter_top_n=1,  # only one of the two can make the shortlist
+    )
+
+    assert [c["company_name"] for c in handoff] == ["Company 1"]  # the specialist, not the bigger-sounding rank
+    by_id = {entry["company_id"]: entry for entry in evaluation_log}
+    assert by_id["SA-001"]["stage"] == "scored" and by_id["SA-001"]["revenue_tier"] == "low"
+    assert by_id["SA-002"]["stage"] == "pre-filtered" and by_id["SA-002"]["pre_filter_cut"] == "rank"
+    assert by_id["SA-001"]["fit_score"] >= 0.7  # competitive despite the low revenue tier
 
 
 # --------------------------------------------------------------------------- #
@@ -1334,29 +1370,32 @@ def test_zero_survivors_after_the_industry_gate_makes_no_llm_calls(monkeypatch):
 
     summary = scoring.summarize_funnel(evaluation_log, target_location="Riyadh")
     assert summary["status"] == scoring.STATUS_NO_MATCHES
-    assert summary["reason"] == "No companies found in Riyadh matching Banking with a sufficient revenue tier."
+    assert summary["reason"] == "No companies found in Riyadh matching Banking."
     assert summary["funnel_summary"] == (
-        "5 loaded -> 5 in Riyadh -> 0 with industry match -> 0 passing revenue tier -> 0 scored"
+        "5 loaded -> 5 in Riyadh -> 0 with industry match -> 0 scored"
     )
 
 
-def test_zero_survivors_after_the_revenue_gate_makes_no_llm_calls(monkeypatch):
+def test_low_revenue_across_the_whole_batch_does_not_produce_no_matches(monkeypatch):
+    """Revenue is no longer a gate, so a batch that is entirely low-tier still
+    reaches Stage 2 and status stays "ok" - the old "revenue gate" no_matches
+    case no longer exists."""
     calls = []
     monkeypatch.setattr(scoring, "_call_llm", _counting_llm(calls))
-    companies = [_company(i, "Banking", 50_000_000, "Bank cyber training.") for i in range(4)]  # low tier
+    companies = [_company(i, "Banking", 50_000_000, "Bank cyber training.") for i in range(4)]  # all low tier
 
     evaluation_log = []
     handoff = rank_prospects(
         companies, "Bank cyber phishing training.", icp_industries=["Banking"], evaluation_log=evaluation_log
     )
 
-    assert handoff == []
-    assert calls == []
-    assert all(entry["pre_filter_cut"] == "revenue" for entry in evaluation_log)
+    assert len(handoff) == 4  # top_n defaults to 7; all 4 scored and selected
+    assert len(calls) == 4
+    assert all(entry["stage"] == "scored" and entry["revenue_tier"] == "low" for entry in evaluation_log)
     summary = scoring.summarize_funnel(evaluation_log)  # no city given
-    assert summary["status"] == scoring.STATUS_NO_MATCHES
-    assert summary["reason"] == "No companies found matching Banking with a sufficient revenue tier."
-    assert summary["funnel_summary"] == "4 loaded -> 4 with industry match -> 0 passing revenue tier -> 0 scored"
+    assert summary["status"] == scoring.STATUS_OK
+    assert summary["reason"] is None
+    assert summary["funnel_summary"] == "4 loaded -> 4 with industry match -> 4 scored"
 
 
 def test_summarize_funnel_counts_every_stage(monkeypatch):
@@ -1364,8 +1403,9 @@ def test_summarize_funnel_counts_every_stage(monkeypatch):
     companies = (
         [_company_in(i, "Jeddah") for i in range(3)]  # location-filtered
         + [_company(10 + i, "Mining", 2_000_000_000, "Bank cyber training.") for i in range(2)]  # industry cut
-        + [_company(20 + i, "Banking", 1_000, "Bank cyber training.") for i in range(4)]  # revenue cut
-        + [_company(30 + i, "Banking", 2_000_000_000 + i, "Bank cyber training.") for i in range(6)]  # survivors
+        + [_company(20 + i, "Banking", 1_000, "Bank cyber training.") for i in range(4)]  # low revenue tier, but
+        #   no longer a gate: these are industry-gate survivors now, just weaker ones (see below)
+        + [_company(30 + i, "Banking", 2_000_000_000 + i, "Bank cyber training.") for i in range(6)]  # top tier
         + [{"company_name": "no id", "location": "Riyadh"}]  # skipped
     )
 
@@ -1385,12 +1425,22 @@ def test_summarize_funnel_counts_every_stage(monkeypatch):
     assert summary["reason"] is None
     assert (summary["loaded"], summary["location_filtered"], summary["in_location"]) == (16, 3, 13)
     assert (summary["skipped"], summary["candidates"]) == (1, 12)
+    # All 10 Banking companies pass the industry gate now, the 4 low-revenue
+    # ones included; the Step 3 cap (prefilter_top_n=5) is what narrows them.
     assert (summary["industry_cut"], summary["industry_pass"]) == (2, 10)
-    assert (summary["revenue_cut"], summary["survivors"]) == (4, 6)
-    assert (summary["rank_cut"], summary["shortlisted"], summary["scored"]) == (1, 5, 5)
+    assert summary["survivors"] == 10
+    assert (summary["rank_cut"], summary["shortlisted"], summary["scored"]) == (5, 5, 5)
     assert summary["funnel_summary"] == (
-        "16 loaded -> 13 in Riyadh -> 10 with industry match -> 6 passing revenue tier -> 5 scored (capped at 5)"
+        "16 loaded -> 13 in Riyadh -> 10 with industry match -> 5 scored (capped at 5)"
     )
+    # Same industry_score and description for all 10, so the Step 3 tie-break
+    # (pre_filter_score, driven by revenue_score) keeps the top-tier
+    # companies over the low-tier ones: the 4 low-revenue companies and the
+    # smallest of the 6 top-tier ones are cut at the cap, not by revenue alone.
+    by_id = {entry["company_id"]: entry for entry in evaluation_log}
+    scored_ids = {entry["company_id"] for entry in evaluation_log if entry["stage"] == "scored"}
+    assert scored_ids == {"SA-031", "SA-032", "SA-033", "SA-034", "SA-035"}
+    assert all(by_id[i]["pre_filter_cut"] == "rank" for i in ("SA-020", "SA-021", "SA-022", "SA-023", "SA-030"))
 
 
 def test_qualify_prospects_reports_no_matches_without_calling_the_llm(tmp_path, monkeypatch):
@@ -1415,9 +1465,9 @@ def test_qualify_prospects_reports_no_matches_without_calling_the_llm(tmp_path, 
     )
 
     assert result["status"] == "no_matches"
-    assert result["reason"] == "No companies found in Riyadh matching Banking with a sufficient revenue tier."
+    assert result["reason"] == "No companies found in Riyadh matching Banking."
     assert result["funnel_summary"] == (
-        "6 loaded -> 3 in Riyadh -> 0 with industry match -> 0 passing revenue tier -> 0 scored"
+        "6 loaded -> 3 in Riyadh -> 0 with industry match -> 0 scored"
     )
     assert result["companies"] == []
     assert result["selected"] is None
@@ -1484,10 +1534,10 @@ def test_demo_prints_a_friendly_message_when_nothing_matches(monkeypatch, capsys
     demo._run_once(companies)
 
     out = capsys.readouterr().out
-    assert "No companies matched all three filters (location, industry, revenue) for this product." in out
+    assert "No companies matched the location and industry filters for this product." in out
     assert "Try a different city, or the product description may need broader target industries." in out
-    assert "No companies found in Riyadh matching Banking with a sufficient revenue tier." in out
-    assert "-> 0 passing revenue tier -> all 0 go to the LLM" in out  # the funnel still prints
+    assert "No companies found in Riyadh matching Banking." in out
+    assert "-> all 0 go to the LLM" in out  # the funnel still prints
     assert "3 PRE-FILTERED before the LLM step (3 failed the industry gate" in out
     assert "EVALUATED BY THE LLM" not in out
     assert "SELECTED" not in out
@@ -1758,7 +1808,7 @@ def test_demo_blank_clarification_stops_without_a_second_inference(monkeypatch, 
 # Agent-3 handoff — the approved output contract
 # --------------------------------------------------------------------------- #
 
-HANDOFF_KEYS = {"company_name", "fit_score", "match_level", "reason", "email"}
+HANDOFF_KEYS = {"company_id", "company_name", "fit_score", "match_level", "reason", "email"}
 
 
 def test_match_level_bands():
@@ -1781,6 +1831,7 @@ def test_handoff_surfaces_the_llm_reason_and_the_email_on_file(monkeypatch):
 
     assert handoff == [
         {
+            "company_id": "SA-001",
             "company_name": "Company 1",
             "fit_score": 0.96,  # 0.30*1.0 + 0.30*1.0 + 0.40*0.9
             "match_level": "high match",
@@ -1826,8 +1877,10 @@ def test_handoff_rounds_fit_score_to_two_decimals_while_the_log_keeps_four(monke
     entry = evaluation_log[0]
     assert entry["fit_score"] == 0.9333
     assert entry["description_reasoning"] == "r"
-    # The internals are not lost, they live in the developer-facing log only.
-    for key in ("company_id", "industry_score", "revenue_score", "embedding_score", "description_score",
+    # company_id is on both (Agent 3's contact research keys on it); the rest
+    # of the internals are not lost, they live in the developer-facing log only.
+    assert handoff[0]["company_id"] == entry["company_id"]
+    for key in ("industry_score", "revenue_score", "embedding_score", "description_score",
                 "pre_filter_score", "reasoning"):
         assert key in entry
         assert key not in handoff[0]

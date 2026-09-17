@@ -125,7 +125,7 @@ def _final_result(
         "buyer_profile": agent2.get("buyer_profile"),
         "buyer_profile_source": agent2.get("buyer_profile_source", "not_run"),
         "funnel_summary": agent2.get("funnel_summary"),
-        # The Agent 3 contract list (company_name, fit_score, match_level, reason, email).
+        # The Agent 3 contract list (company_id, company_name, fit_score, match_level, reason, email).
         "companies": list(agent2.get("companies") or []),
         "selected": agent2.get("selected"),
         "needs_human_review": agent2.get("needs_human_review", True),
