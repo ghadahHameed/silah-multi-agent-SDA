@@ -100,3 +100,20 @@ python test_agent.py                                     # Agent 1's own live ch
 python demo_agent2_run.py                                # Agent 2 alone, interactive
 python test_outreach.py                                  # Agent 3's own live checks (drafts only)
 ```
+
+## Sending a draft
+
+A pipeline run never sends. To mail a draft after reading it, save the run's result to JSON
+and use `send_outreach.py`, which sends the exact text that was drafted (no regeneration, no
+new API call):
+
+```bash
+python send_outreach.py result.json                      # list the drafts
+python send_outreach.py result.json --company SA-001     # send one
+python send_outreach.py result.json --all                # send every draft
+```
+
+It needs `SILAH_SMTP_SENDER_EMAIL` and `SILAH_SMTP_APP_PASSWORD` in `.env` and **refuses to
+run without them**. That refusal is deliberate: `outreach_agent.send_actual_email` falls back
+to a simulation mode that reports success without sending, which is fine for its own manual
+test but would be misleading here.
