@@ -89,15 +89,46 @@ def _get_chain():
     return _chain_cache["chain"]
 
 # 5. Real SMTP Email Sender Function
+# Host and port per provider, picked from the sender's domain. Overridable
+# with SILAH_SMTP_HOST / SILAH_SMTP_PORT for anything not listed.
+SMTP_HOSTS = {
+    "gmail.com": ("smtp.gmail.com", 587),
+    "googlemail.com": ("smtp.gmail.com", 587),
+    "outlook.com": ("smtp-mail.outlook.com", 587),
+    "hotmail.com": ("smtp-mail.outlook.com", 587),
+    "live.com": ("smtp-mail.outlook.com", 587),
+    "msn.com": ("smtp-mail.outlook.com", 587),
+    "yahoo.com": ("smtp.mail.yahoo.com", 587),
+    "icloud.com": ("smtp.mail.me.com", 587),
+    "me.com": ("smtp.mail.me.com", 587),
+}
+
+
+def smtp_server_for(sender_email: str) -> tuple:
+    """(host, port) for this sender: the env override, else the domain's server.
+
+    Gmail was hardcoded here, which silently failed for every other provider:
+    an Outlook address authenticating against smtp.gmail.com is rejected no
+    matter how right the password is. Falls back to Gmail's so existing
+    behaviour is unchanged for Gmail senders.
+    """
+    host = os.getenv("SILAH_SMTP_HOST", "").strip()
+    port = os.getenv("SILAH_SMTP_PORT", "").strip()
+    if host:
+        return host, int(port) if port.isdigit() else 587
+    domain = sender_email.rpartition("@")[2].strip().lower()
+    return SMTP_HOSTS.get(domain, ("smtp.gmail.com", 587))
+
+
 def send_actual_email(sender_email: str, sender_password: str, to_email: str, subject: str, body: str) -> bool:
-    """Sends the actual email using SMTP (Defaulted to Gmail)."""
+    """Sends the actual email using SMTP (server chosen from the sender's domain)."""
     if not sender_password or sender_password == "DUMMY_PASSWORD":
         print("\n[INFO] Simulation Mode: Email was NOT actually sent because no real App Password was provided.")
         return True
         
     try:
-        smtp_server = "smtp.gmail.com"
-        smtp_port = 587
+        smtp_server, smtp_port = smtp_server_for(sender_email)
+        print(f"[INFO] Connecting to {smtp_server}:{smtp_port} as {sender_email}")
         
         msg = MIMEMultipart()
         msg['From'] = sender_email

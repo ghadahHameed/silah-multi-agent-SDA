@@ -96,15 +96,37 @@ def main() -> None:
 
     sender, password = credentials()  # exits if absent; never silently simulates
 
+    failures = 0
     for draft in chosen:
         to_email = draft.get("to_email")
         if not to_email:
             print(f"[SKIP] {draft['company_name']}: no address on file.")
             continue
-        print(f"\nSending to {draft['company_name']} <{to_email}>")
+        print()
+        print(f"Sending to {draft['company_name']} <{to_email}>")
         print(f"  Subject: {draft['email_subject']}")
         sent = send_actual_email(sender, password, to_email, draft["email_subject"], draft["email_body"])
-        print("  [SENT]" if sent else "  [FAILED] see the SMTP error above")
+        if sent:
+            print("  [SENT]")
+        else:
+            failures += 1
+            print("  [FAILED] see the SMTP error above. Nothing was delivered.")
+
+    if failures:
+        stripped = password.replace(" ", "")
+        print()
+        print(f"{failures} message(s) failed. Common causes of a 535 Authentication unsuccessful:")
+        if len(stripped) != 16:
+            print(f"  - The password in .env is {len(stripped)} characters; an app password is 16.")
+            print("    A normal account password does not work for SMTP.")
+        domain = sender.rpartition("@")[2].lower()
+        if domain in ("hotmail.com", "outlook.com", "live.com", "msn.com"):
+            print("  - Microsoft has been turning off basic SMTP authentication for personal")
+            print(f"    Outlook/Hotmail accounts, so {sender} may be refused even with the right")
+            print("    password. A Gmail account with an App Password is the reliable route.")
+        print("  - Set SILAH_SMTP_SENDER_EMAIL to a Gmail address, turn on 2-Step Verification,")
+        print("    then create a 16-character App Password at https://myaccount.google.com/apppasswords")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
