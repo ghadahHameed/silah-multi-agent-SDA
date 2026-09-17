@@ -2,6 +2,8 @@
 langchain
 langchain-openai
 pydantic
+# Agent 1 optional (DataBsase.py, Supabase persistence; needs SUPABASE_URL + SUPABASE_KEY)
+supabase
 # Agent 2 (qualification_agent.py, scoring.py)
 sentence-transformers
 tenacity
