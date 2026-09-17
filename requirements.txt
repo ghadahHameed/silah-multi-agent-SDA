@@ -9,6 +9,8 @@ sentence-transformers
 tenacity
 numpy
 openai
+# Agent 3 (outreach_agent.py)
+langchain-core
 # shared
 python-dotenv
 pytest
