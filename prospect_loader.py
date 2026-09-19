@@ -16,6 +16,15 @@ import logging
 
 logger = logging.getLogger("agent2.prospect_loader")
 
+
+class ProspectDataError(RuntimeError):
+    """The prospect CSV could not be read at all.
+
+    Distinct from a few malformed rows, which are skipped with a warning: this
+    means there is no data to qualify, and it names the path so the cause is
+    obvious from the message alone.
+    """
+
 def _clean(value) -> str:
     """Normalise a raw CSV cell to a trimmed string."""
     if value is None:
@@ -31,17 +40,42 @@ def load_prospects(csv_path: str) -> list[dict]:
     """
     companies: list[dict] = []
 
-    with open(csv_path, newline="", encoding="utf-8-sig") as handle:
+    try:
+        handle = open(csv_path, newline="", encoding="utf-8-sig")
+    except FileNotFoundError as error:
+        raise ProspectDataError(f"Prospect CSV not found: {csv_path}") from error
+    except PermissionError as error:
+        raise ProspectDataError(f"No permission to read the prospect CSV: {csv_path}") from error
+    except OSError as error:
+        raise ProspectDataError(
+            f"Could not open the prospect CSV {csv_path} ({error.__class__.__name__}): {error}"
+        ) from error
+
+    with handle:
         # Sniff the delimiter so both comma- and semicolon-separated exports work.
-        sample = handle.read(4096)
-        handle.seek(0)
+        try:
+            sample = handle.read(4096)
+            handle.seek(0)
+        except UnicodeDecodeError as error:
+            raise ProspectDataError(
+                f"Prospect CSV {csv_path} is not valid UTF-8; re-export it as UTF-8 ({error})"
+            ) from error
         try:
             dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
             reader = csv.DictReader(handle, dialect=dialect)
         except csv.Error:
             reader = csv.DictReader(handle)
 
-        for line_number, raw_row in enumerate(reader, start=2):
+        try:
+            rows = list(enumerate(reader, start=2))
+        except UnicodeDecodeError as error:
+            raise ProspectDataError(
+                f"Prospect CSV {csv_path} is not valid UTF-8; re-export it as UTF-8 ({error})"
+            ) from error
+        except csv.Error as error:
+            raise ProspectDataError(f"Prospect CSV {csv_path} is malformed: {error}") from error
+
+        for line_number, raw_row in rows:
             # ``None`` key holds surplus columns from a malformed row; drop it.
             row = {
                 (key or "").strip().lower(): _clean(value)

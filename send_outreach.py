@@ -36,15 +36,42 @@ PLACEHOLDER_PASSWORDS = {"", "DUMMY_PASSWORD", "changeme", "sk-...", "..."}
 
 
 def load_drafts(path: str) -> list:
-    """The DRAFT records from a saved run_pipeline result."""
-    with open(path, encoding="utf-8") as handle:
-        result = json.load(handle)
-    drafts = [r for r in result.get("outreach", []) if r.get("outreach_status") == "DRAFT"]
-    by_id = {c["company_id"]: c for c in result.get("companies", [])}
+    """The DRAFT records from a saved run_pipeline result.
+
+    Exits with a plain message rather than a traceback when the file is
+    missing, unreadable, not JSON, or JSON of the wrong shape: this is a CLI
+    argument, so a typo in the path is the likeliest way to get here.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            result = json.load(handle)
+    except FileNotFoundError:
+        print(f"No such file: {path}")
+        print("Pass the result.json a pipeline run saved.")
+        sys.exit(1)
+    except json.JSONDecodeError as error:
+        print(f"{path} is not valid JSON ({error}).")
+        sys.exit(1)
+    except OSError as error:
+        print(f"Could not read {path} ({error.__class__.__name__}): {error}")
+        sys.exit(1)
+
+    if not isinstance(result, dict):
+        print(f"{path} holds {type(result).__name__}, not a pipeline result object.")
+        sys.exit(1)
+
+    drafts = [
+        r for r in result.get("outreach", [])
+        if isinstance(r, dict) and r.get("outreach_status") == "DRAFT"
+    ]
+    by_id = {
+        c["company_id"]: c for c in result.get("companies", [])
+        if isinstance(c, dict) and "company_id" in c
+    }
     for draft in drafts:
         # The address Agent 2 had on file; adapt_agent2_company already proved
         # it is a real address (a DRAFT is only produced when it is).
-        draft["to_email"] = by_id.get(draft["company_id"], {}).get("email")
+        draft["to_email"] = by_id.get(draft.get("company_id"), {}).get("email")
     return drafts
 
 

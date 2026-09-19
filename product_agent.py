@@ -1,3 +1,4 @@
+import logging
 import os
 
 from dotenv import load_dotenv
@@ -9,6 +10,8 @@ from ratelimit import LIMITER
 
 
 load_dotenv()
+
+logger = logging.getLogger("agent1.product_agent")
 
 
 ALLOWED_INDUSTRIES = [
@@ -179,6 +182,24 @@ def _invoke_model(prompt: str):
         ) from error
 
 
+def _known_industries_only(industries: list) -> list:
+    """Keep only names from ALLOWED_INDUSTRIES, in order, without duplicates.
+
+    The prompt tells the model to use the taxonomy and nothing else, but
+    nothing enforced it: a hallucinated category used to flow straight into
+    the output. Matched case-insensitively so "cybersecurity" still counts.
+    """
+    by_normalized = {name.strip().lower(): name for name in ALLOWED_INDUSTRIES}
+    kept: list = []
+    for raw_name in industries or []:
+        name = by_normalized.get(str(raw_name).strip().lower())
+        if name is None:
+            logger.warning("ignoring industry %r: not in the taxonomy", raw_name)
+        elif name not in kept:
+            kept.append(name)
+    return kept
+
+
 def analyze_product(
     product_name: str,
     product_description: str,
@@ -252,6 +273,7 @@ If the description is clear enough:
 """
 
     analysis = _invoke_model(prompt)
+    analysis.icp_industries = _known_industries_only(analysis.icp_industries)
 
     sender_info = SenderInfo(
         name=sender_name,

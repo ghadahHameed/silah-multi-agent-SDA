@@ -32,7 +32,7 @@ from typing import Optional
 
 from dotenv import load_dotenv
 
-from outreach_agent import ContactResearch, run_outreach_agent
+from outreach_agent import ContactResearch, OutreachResult, run_outreach_agent
 from product_agent import Agent1Output, analyze_product
 from qualification_agent import DEFAULT_LOG_PATH, DEFAULT_PROSPECTS_CSV, qualify_prospects
 from scoring_config import OPENAI_MODEL as AGENT2_MODEL
@@ -147,22 +147,44 @@ def run_outreach(result: dict, *, dry_run: bool = True, approve=None, app_passwo
     sent and nothing is asked on stdin (rule 4). The sender block comes from
     Agent 1's ``sender_info``, which is what it was carried through for.
     """
-    sender = result["sender_info"]
-    product_name = result["product"]["name"]
+    try:
+        sender = result["sender_info"]
+        product_name = result["product"]["name"]
+        companies = result["companies"]
+    except (KeyError, TypeError) as error:
+        raise ValueError(
+            "run_outreach expects a result from run_pipeline (needs sender_info, "
+            f"product.name and companies); got {error}"
+        ) from error
+
     outreach: list = []
-    for company in result["companies"]:
+    for company in companies:
         contact = adapt_agent2_company(company)
-        record = run_outreach_agent(
-            contact,
-            product_name,
-            sender["name"],
-            sender["company_name"],
-            sender["email"],
-            sender["phone"],
-            app_password,
-            dry_run=dry_run,
-            approve=approve,
-        )
+        try:
+            record = run_outreach_agent(
+                contact,
+                product_name,
+                sender["name"],
+                sender["company_name"],
+                sender["email"],
+                sender["phone"],
+                app_password,
+                dry_run=dry_run,
+                approve=approve,
+            )
+        except Exception as error:
+            # Agent 3 already degrades a failed draft to REVIEW on its own; this
+            # catches anything it could not, so one company never costs the rest.
+            logger.warning(
+                "Agent 3 failed for %s (%s); recording it for review",
+                contact.company_name, error.__class__.__name__,
+            )
+            record = OutreachResult(
+                company_id=contact.company_id,
+                company_name=contact.company_name,
+                outreach_status="REVIEW",
+                status_reason=f"Outreach failed ({error.__class__.__name__}). Needs human review.",
+            )
         outreach.append(record.model_dump())
     logger.info(
         "Agent 3: %d companies -> %s",

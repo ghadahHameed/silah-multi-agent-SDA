@@ -1,5 +1,6 @@
 import os
 import smtplib
+import socket
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from dotenv import load_dotenv
@@ -94,6 +95,9 @@ def _get_chain():
 # 5. Real SMTP Email Sender Function
 # Host and port per provider, picked from the sender's domain. Overridable
 # with SILAH_SMTP_HOST / SILAH_SMTP_PORT for anything not listed.
+# Without a timeout a dead SMTP host hangs the process indefinitely.
+SMTP_TIMEOUT_SECONDS = 30
+
 SMTP_HOSTS = {
     "gmail.com": ("smtp.gmail.com", 587),
     "googlemail.com": ("smtp.gmail.com", 587),
@@ -139,14 +143,37 @@ def send_actual_email(sender_email: str, sender_password: str, to_email: str, su
         msg['Subject'] = subject
         msg.attach(MIMEText(body, 'plain'))
         
-        server = smtplib.SMTP(smtp_server, smtp_port)
-        server.starttls()
-        server.login(sender_email, sender_password)
-        server.send_message(msg)
-        server.quit()
+        server = smtplib.SMTP(smtp_server, smtp_port, timeout=SMTP_TIMEOUT_SECONDS)
+        try:
+            server.starttls()
+            server.login(sender_email, sender_password)
+            server.send_message(msg)
+        finally:
+            # quit() can itself raise on a half-open connection; the send has
+            # already happened either way, so never let it mask the real error.
+            try:
+                server.quit()
+            except Exception:
+                pass
         return True
-    except Exception as e:
-        print(f"\n[ERROR] Failed to send email via SMTP: {e}")
+    # Each failure below needs a different fix, so they are not one blanket
+    # message: a refused login is not a refused recipient is not a dead link.
+    except smtplib.SMTPAuthenticationError as e:
+        print(f"\n[ERROR] SMTP rejected the login for {sender_email}: {e}")
+        print("        Use a 16-character app password, not the account password.")
+        return False
+    except smtplib.SMTPRecipientsRefused as e:
+        print(f"\n[ERROR] SMTP refused the recipient {to_email}: {e.recipients}")
+        return False
+    except smtplib.SMTPSenderRefused as e:
+        print(f"\n[ERROR] SMTP refused the sender {sender_email}: {e}")
+        return False
+    except (smtplib.SMTPConnectError, socket.timeout, socket.gaierror, OSError) as e:
+        print(f"\n[ERROR] Could not reach {smtp_server}:{smtp_port} ({e.__class__.__name__}): {e}")
+        print("        Check the network, or SILAH_SMTP_HOST if you set it.")
+        return False
+    except smtplib.SMTPException as e:
+        print(f"\n[ERROR] Failed to send email via SMTP ({e.__class__.__name__}): {e}")
         return False
 
 # 6. Core Agent Logic
