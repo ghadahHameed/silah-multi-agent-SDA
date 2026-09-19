@@ -93,6 +93,7 @@ from tenacity import (
 )
 
 from industry_lookup import KNOWN_INDUSTRIES, industry_similarity, normalize
+from ratelimit import LIMITER
 from scoring_config import (
     DESCRIPTION_SIMILARITY_HIGH,
     DESCRIPTION_SIMILARITY_LOW,
@@ -495,6 +496,7 @@ LLM_SYSTEM_PROMPT = (
     retry=retry_if_not_exception_type(RuntimeError),
 )
 def _call_llm(product_description: str, business_description: str) -> dict:
+    LIMITER.acquire()  # shared budget across all three agents
     """One scoring call. Retried with backoff on transient API failures."""
     client = _get_openai_client()
     request = dict(
@@ -626,6 +628,7 @@ def _icp_inference_format(known_industries: list) -> dict:
 )
 def _call_llm_infer(product_description: str, known_industries: list) -> dict:
     """One ICP call. Retried with backoff on transient API failures."""
+    LIMITER.acquire()  # shared budget across all three agents
     client = _get_openai_client()
     request = dict(
         model=OPENAI_MODEL,

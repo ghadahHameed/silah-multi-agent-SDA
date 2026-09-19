@@ -7,6 +7,9 @@ from pydantic import BaseModel
 from langchain_openai import ChatOpenAI
 from langchain_core.tools import tool
 from langchain_core.prompts import ChatPromptTemplate
+from tenacity import retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential_jitter
+
+from ratelimit import LIMITER
 
 # 1. Load Environment Variables (Ensure OPENAI_API_KEY is in your .env file)
 load_dotenv()
@@ -147,6 +150,19 @@ def send_actual_email(sender_email: str, sender_password: str, to_email: str, su
         return False
 
 # 6. Core Agent Logic
+# Retry policy matched to Agent 2's: three attempts with exponential backoff
+# and jitter, but never retry a missing key, which fails identically every time.
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential_jitter(initial=1, max=10),
+    retry=retry_if_not_exception_type(RuntimeError),
+)
+def _invoke_chain(inputs: dict):
+    """One model call, rate-limited and retried."""
+    LIMITER.acquire()  # shared budget across all three agents
+    return _get_chain().invoke(inputs)
+
+
 def console_approval(contact_data: "ContactResearch", email_subject: str, email_body: str) -> bool:
     """Default approval step for interactive use: show the draft, ask on stdin.
 
@@ -195,15 +211,26 @@ def run_outreach_agent(
             status_reason="Missing company email. Needs human review."
         )
     
-    response = _get_chain().invoke({
-        "product_name": product_name,
-        "company_name": contact_data.company_name,
-        "company_email": contact_data.company_email,
-        "sender_name": sender_name,
-        "sender_company": sender_company,
-        "sender_email": sender_email,
-        "sender_phone": sender_phone
-    })
+    try:
+        response = _invoke_chain({
+            "product_name": product_name,
+            "company_name": contact_data.company_name,
+            "company_email": contact_data.company_email,
+            "sender_name": sender_name,
+            "sender_company": sender_company,
+            "sender_email": sender_email,
+            "sender_phone": sender_phone
+        })
+    except Exception as error:
+        # One company's failed call must not lose the rest of the batch: flag
+        # it for review the same way a missing address is flagged.
+        print(f"[WARNING] Could not draft an email for {contact_data.company_name}: {error}")
+        return OutreachResult(
+            company_id=contact_data.company_id,
+            company_name=contact_data.company_name,
+            outreach_status="REVIEW",
+            status_reason=f"Draft failed ({error.__class__.__name__}). Needs human review.",
+        )
     
     if response.tool_calls:
         for tool_call in response.tool_calls:

@@ -3,6 +3,9 @@ import os
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 from langchain_openai import ChatOpenAI
+from tenacity import retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential_jitter
+
+from ratelimit import LIMITER
 
 
 load_dotenv()
@@ -57,6 +60,10 @@ ALLOWED_INDUSTRIES = [
     "Travel Technology",
     "Utilities"
 ]
+
+class ProductAnalysisError(RuntimeError):
+    """Agent 1's model call failed after retries. Raised instead of a raw API error."""
+
 
 DEFAULT_CLARIFICATION_QUESTION = "What business problem does this product solve?"
 
@@ -146,6 +153,32 @@ def _get_model():
     return _model_cache["model"]
 
 
+# Retry policy matched to Agent 2's: three attempts with exponential backoff
+# and jitter, but never retry a missing key, which is a config error that
+# will fail identically every time.
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential_jitter(initial=1, max=10),
+    retry=retry_if_not_exception_type(RuntimeError),
+)
+def _invoke_model(prompt: str):
+    """One model call, rate-limited and retried.
+
+    Without this, a single 429 or dropped connection ended the whole run with
+    a raw traceback. ``ProductAnalysisError`` gives the caller something it
+    can catch and explain instead.
+    """
+    LIMITER.acquire()  # shared budget across all three agents
+    try:
+        return _get_model().invoke(prompt)
+    except RuntimeError:
+        raise  # missing key: surfaced as-is, not retried
+    except Exception as error:
+        raise ProductAnalysisError(
+            f"Agent 1 could not analyse the product ({error.__class__.__name__}): {error}"
+        ) from error
+
+
 def analyze_product(
     product_name: str,
     product_description: str,
@@ -218,7 +251,7 @@ If the description is clear enough:
 - set clarification_question to null
 """
 
-    analysis = _get_model().invoke(prompt)
+    analysis = _invoke_model(prompt)
 
     sender_info = SenderInfo(
         name=sender_name,

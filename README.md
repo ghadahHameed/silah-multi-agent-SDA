@@ -90,6 +90,25 @@ OPENAI_MODEL=gpt-5.6-luna        # Agents 1 and 3 read this; Agent 2 uses scorin
 `OPENAI_MODEL` here must match `scoring_config.OPENAI_MODEL`; the orchestrator logs a warning
 at import if they differ.
 
+## Rate limiting
+
+All three agents call the same API with the same key, so they share one budget:
+`ratelimit.LIMITER`, a single instance imported by each. The rule is one sentence long, which
+is the point: **no more than N requests in any 60-second window**, where N is
+`SILAH_MAX_REQUESTS_PER_MINUTE` (default 60). A call takes a slot if the window has room,
+otherwise it sleeps exactly until the oldest call ages out.
+
+A full pipeline run makes about 22 calls, comfortably under the default, so in practice
+nothing waits. Throttling only starts on a run big enough to actually risk a 429.
+
+Rate limiting does not replace retry, it complements it. The limiter stops *us* sending too
+fast; the `tenacity` retry on each call site handles the 429 that still arrives when something
+else is sharing the key. Every call site now has both, with the same policy: three attempts,
+exponential backoff with jitter, and no retry on a missing key, which would fail identically
+every time.
+
+The test suite disables the limiter in `conftest.py`, so it never sleeps.
+
 ## Run
 
 ```bash
