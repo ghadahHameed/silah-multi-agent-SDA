@@ -16,18 +16,6 @@ import logging
 
 logger = logging.getLogger("agent2.prospect_loader")
 
-FIELDS = [
-    "company_id",
-    "company_name",
-    "industry",
-    "location",
-    "business_description",
-    "website",
-    "email",
-    "revenue_sar",
-]
-
-
 def _clean(value) -> str:
     """Normalise a raw CSV cell to a trimmed string."""
     if value is None:
