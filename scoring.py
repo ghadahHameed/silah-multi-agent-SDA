@@ -690,38 +690,44 @@ def _resolve_icp(icp_industries, buyer_profile, icp_description: str) -> tuple:
     """
     if isinstance(icp_industries, str):
         icp_industries = [icp_industries]
-    # An empty list counts as not provided: there is nothing to pin, so infer.
+    # None means "not provided, so infer it". An empty list or a blank string
+    # counts as not provided too: there is nothing to pin.
     industries = list(icp_industries) if icp_industries else None
-    industry_source = "provided" if industries is not None else None
     profile = (buyer_profile or "").strip() or None
-    profile_source = "provided" if profile else None
+    industry_source = "provided" if industries is not None else None
+    profile_source = "provided" if profile is not None else None
 
-    if industries is None or profile is None:
-        try:
-            inferred_industries, inferred_profile = _infer_icp_strict(icp_description, KNOWN_INDUSTRIES)
-            if industries is None:
-                # "llm_empty": the call succeeded and the model said no
-                # category fits. Deliberately distinct from "llm_failed" (an
-                # outage): rank_prospects stops and asks for clarification on
-                # the former and degrades-but-continues on the latter.
-                industries = inferred_industries
-                industry_source = "llm" if inferred_industries else "llm_empty"
-            if profile is None:
-                profile = inferred_profile or None
-                profile_source = "llm" if profile else "llm_empty"
-        except Exception as error:
-            logger.warning(
-                "ICP inference failed (%s); %s",
-                error.__class__.__name__,
-                "no target industries and embedding the raw product description"
-                if industries is None
-                else "embedding the raw product description",
-            )
-            if industries is None:
-                industries, industry_source = [], "llm_failed"
-            if profile is None:
-                profile_source = "llm_failed"
+    # Exit 1 - the caller pinned both, so no call is made at all.
+    if industries is not None and profile is not None:
+        return industries, industry_source, profile, profile_source
 
+    try:
+        inferred_industries, inferred_profile = _infer_icp_strict(icp_description, KNOWN_INDUSTRIES)
+    except Exception as error:
+        # Exit 2 - an OUTAGE, not an answer. Tagged "llm_failed", which
+        # rank_prospects degrades-but-continues on.
+        logger.warning(
+            "ICP inference failed (%s); %s",
+            error.__class__.__name__,
+            "no target industries and embedding the raw product description"
+            if industries is None
+            else "embedding the raw product description",
+        )
+        if industries is None:
+            industries, industry_source = [], "llm_failed"
+        if profile is None:
+            profile_source = "llm_failed"
+        return industries, industry_source, profile, profile_source
+
+    # Exit 3 - the call ANSWERED. An empty answer means "no category fits" and
+    # is tagged "llm_empty", deliberately distinct from the outage above:
+    # rank_prospects stops and asks for clarification on this one.
+    if industries is None:
+        industries = inferred_industries
+        industry_source = "llm" if inferred_industries else "llm_empty"
+    if profile is None:
+        profile = inferred_profile or None
+        profile_source = "llm" if profile else "llm_empty"
     return industries, industry_source, profile, profile_source
 
 
@@ -1552,24 +1558,22 @@ def summarize_funnel(evaluation_log: list, target_location: Optional[str] = None
     industries = list(first.get("icp_industries") or [])
     target = (target_location or "").strip()
 
-    steps = [f"{loaded} loaded"]
-    if target:
-        steps.append(f"{in_location} in {target}")
-    steps.append(
-        f"{survivors} with industry match"
-        if industries
-        else f"{survivors} past the industry gate (skipped: no target industries)"
-    )
-    steps.append(f"{scored} scored" + (f" (capped at {shortlisted})" if cuts["rank"] else ""))
+    # The counts above are the facts; everything below only turns them into an
+    # outcome and a sentence. One decision, three outcomes, in priority order.
+    if not_evaluated:
+        status = STATUS_NEEDS_CLARIFICATION
+    elif survivors == 0:
+        status = STATUS_NO_MATCHES
+    else:
+        status = STATUS_OK
 
     reason, prompt_for_user = None, None
     if not loaded:
         reason = "No companies were loaded; nothing to qualify."
-    elif not_evaluated:
+    elif status == STATUS_NEEDS_CLARIFICATION:
         # Step 0 inferred no industry: the run stopped before any gate.
         reason, prompt_for_user = CLARIFICATION_REASON, CLARIFICATION_PROMPT
-        steps = [f"{loaded} loaded", "0 evaluated (no target industries inferred; needs clarification)"]
-    elif survivors == 0:
+    elif status == STATUS_NO_MATCHES:
         where = f" in {target}" if target else ""
         reason = (
             f"No companies found{where} matching {', '.join(industries)}."
@@ -1577,12 +1581,19 @@ def summarize_funnel(evaluation_log: list, target_location: Optional[str] = None
             else f"No companies found{where} (the industry gate was skipped: no target industries)."
         )
 
-    if not_evaluated:
-        status = STATUS_NEEDS_CLARIFICATION
-    elif survivors == 0:
-        status = STATUS_NO_MATCHES
+    if status == STATUS_NEEDS_CLARIFICATION:
+        steps = [f"{loaded} loaded", "0 evaluated (no target industries inferred; needs clarification)"]
     else:
-        status = STATUS_OK
+        steps = [f"{loaded} loaded"]
+        if target:
+            steps.append(f"{in_location} in {target}")
+        steps.append(
+            f"{survivors} with industry match"
+            if industries
+            else f"{survivors} past the industry gate (skipped: no target industries)"
+        )
+        steps.append(f"{scored} scored" + (f" (capped at {shortlisted})" if cuts["rank"] else ""))
+
     return {
         "status": status,
         "reason": reason,

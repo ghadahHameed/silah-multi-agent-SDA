@@ -105,10 +105,12 @@ def qualify_prospects(
     """
     companies = load_prospects(csv_path)
 
-    if not companies:
-        return {
-            "status": "empty_dataset",
-            "reason": "Prospect dataset is empty; nothing to qualify.",
+    # Every exit below returns the same keys; _result fills in the defaults so
+    # each path only states what is different about it.
+    def _result(**overrides) -> dict:
+        base = {
+            "status": "ok",
+            "reason": None,
             "prompt_for_user": None,
             "funnel_summary": "0 loaded",
             "companies": [],
@@ -119,8 +121,13 @@ def qualify_prospects(
             "buyer_profile_source": "not_run",
             "selected": None,
             "needs_human_review": True,
-            "review_reason": "Prospect dataset is empty; nothing to qualify.",
+            "review_reason": None,
         }
+        return {**base, **overrides}
+
+    if not companies:
+        empty = "Prospect dataset is empty; nothing to qualify."
+        return _result(status="empty_dataset", reason=empty, review_reason=empty)
 
     evaluation_log: list = []
     try:
@@ -141,16 +148,13 @@ def qualify_prospects(
         # hand the question back rather than scoring the city on size alone.
         summary = summarize_funnel(evaluation_log, target_location=target_location)
         logger.info("needs clarification: %s (%s)", need.reason, summary["funnel_summary"])
-        return {
+        return _result(
             **need.as_dict(),
-            "funnel_summary": summary["funnel_summary"],
-            "companies": [],
-            "evaluation_log": evaluation_log,
-            "icp_industries": [],
-            "selected": None,
-            "needs_human_review": True,
-            "review_reason": need.reason,
-        }
+            funnel_summary=summary["funnel_summary"],
+            evaluation_log=evaluation_log,
+            icp_industries=[],
+            review_reason=need.reason,
+        )
 
     # Pre-filtered and skipped records have no fit_score; only fully scored
     # companies are candidates for selection.
@@ -170,19 +174,19 @@ def qualify_prospects(
         # rank_prospects holds every company with the gate that cut it.
         logger.info("no matches: %s (%s)", summary["reason"], summary["funnel_summary"])
 
-    return {
-        "status": summary["status"],
-        "reason": summary["reason"],
-        "prompt_for_user": summary["prompt_for_user"],
-        "funnel_summary": summary["funnel_summary"],
-        "companies": ranked_prospects,
-        "evaluation_log": evaluation_log,
-        "icp_industries": first.get("icp_industries", list(icp_industries or [])),
-        "industry_inference_source": first.get("industry_inference_source", "not_run"),
-        "buyer_profile": first.get("buyer_profile", buyer_profile),
-        "buyer_profile_source": first.get("buyer_profile_source", "not_run"),
+    return _result(
+        status=summary["status"],
+        reason=summary["reason"],
+        prompt_for_user=summary["prompt_for_user"],
+        funnel_summary=summary["funnel_summary"],
+        companies=ranked_prospects,
+        evaluation_log=evaluation_log,
+        icp_industries=first.get("icp_industries", list(icp_industries or [])),
+        industry_inference_source=first.get("industry_inference_source", "not_run"),
+        buyer_profile=first.get("buyer_profile", buyer_profile),
+        buyer_profile_source=first.get("buyer_profile_source", "not_run"),
         **selection,
-    }
+    )
 
 
 if __name__ == "__main__":

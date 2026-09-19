@@ -58,6 +58,9 @@ ALLOWED_INDUSTRIES = [
     "Utilities"
 ]
 
+DEFAULT_CLARIFICATION_QUESTION = "What business problem does this product solve?"
+
+
 class SenderInfo(BaseModel):
     name: str
     company_name: str
@@ -233,88 +236,52 @@ If the description is clear enough:
         )
     )
 
-    if not analysis.icp_industries:
-        return Agent1Output(
-            status="needs_clarification",
-            icp_industries=[],
-            buyer_profile="",
-            sender_info=sender_info,
-            search_preferences=search_preferences,
-            clarification_question=(
-                analysis.clarification_question
-                or "What business problem does this product solve?"
-            )
-        )
-
+    # Only three fields differ between the two outcomes; sender_info and
+    # search_preferences are the same either way, so build the result once.
+    ready = bool(analysis.icp_industries)
     return Agent1Output(
-        status="ready",
-        icp_industries=analysis.icp_industries,
-        buyer_profile=analysis.buyer_profile,
+        status="ready" if ready else "needs_clarification",
+        icp_industries=analysis.icp_industries if ready else [],
+        buyer_profile=analysis.buyer_profile if ready else "",
         sender_info=sender_info,
         search_preferences=search_preferences,
-        clarification_question=None
+        clarification_question=None if ready else (
+            analysis.clarification_question or DEFAULT_CLARIFICATION_QUESTION
+        ),
     )
+
+
+# Each prompt is (argument name, prompt text, required). The optional two are
+# converted below; everything else is passed through as typed.
+CLI_PROMPTS = [
+    ("product_name", "Enter product name", True),
+    ("product_description", "Enter product description", True),
+    ("sender_name", "Enter sender name", True),
+    ("sender_company_name", "Enter sender company name", True),
+    ("sender_email", "Enter sender email", True),
+    ("sender_phone", "Enter sender phone", True),
+    ("preferred_city", "Enter preferred city (optional)", False),
+    ("requested_company_count", "Enter number of companies (optional, default = 5)", False),
+]
+
+
+def prompt_for_inputs() -> dict:
+    """Ask for every analyze_product argument on stdin; blank optionals become None."""
+    answers = {}
+    for name, text, required in CLI_PROMPTS:
+        value = input(f"{text}: ").strip()
+        answers[name] = value if (value or required) else None
+
+    count = answers["requested_company_count"]
+    if count is not None:
+        try:
+            answers["requested_company_count"] = int(count)
+        except ValueError:
+            print(f"{count!r} is not a whole number; using the default of 5.")
+            answers["requested_company_count"] = None
+    return answers
 
 
 if __name__ == "__main__":
-
-    product_name = input(
-        "Enter product name: "
-    )
-
-    product_description = input(
-        "Enter product description: "
-    )
-
-    sender_name = input(
-        "Enter sender name: "
-    )
-
-    sender_company_name = input(
-        "Enter sender company name: "
-    )
-
-    sender_email = input(
-        "Enter sender email: "
-    )
-
-    sender_phone = input(
-        "Enter sender phone: "
-    )
-
-    preferred_city_input = input(
-        "Enter preferred city (optional): "
-    ).strip()
-
-    requested_company_count_input = input(
-        "Enter number of companies (optional, default = 5): "
-    ).strip()
-
-    preferred_city = (
-        preferred_city_input
-        if preferred_city_input
-        else None
-    )
-
-    requested_company_count = (
-        int(requested_company_count_input)
-        if requested_company_count_input
-        else None
-    )
-
-    result = analyze_product(
-        product_name=product_name,
-        product_description=product_description,
-        sender_name=sender_name,
-        sender_company_name=sender_company_name,
-        sender_email=sender_email,
-        sender_phone=sender_phone,
-        preferred_city=preferred_city,
-        requested_company_count=requested_company_count
-    )
-
-    print(
-        result.model_dump_json(
-            indent=2
-        )
-    )
+    result = analyze_product(**prompt_for_inputs())
+    print(result.model_dump_json(indent=2))
