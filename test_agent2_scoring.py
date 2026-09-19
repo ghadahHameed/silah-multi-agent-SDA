@@ -630,7 +630,7 @@ def test_stage_two_calls_run_concurrently(monkeypatch):
             "company_name": f"Company {index}",
             "industry": "Banking",
             "location": "Riyadh",
-            "revenue_sar": 1_000_000_000,  # top tier: all 8 pass the revenue gate
+            "revenue_sar": 1_000_000_000,  # top tier: revenue_score 1.0 for all 8
             "business_description": "Bank cyber training.",
         }
         for index in range(8)
@@ -676,7 +676,7 @@ def _counting_llm(calls: list):
 def test_prefilter_caps_the_number_of_llm_calls(monkeypatch):
     calls = []
     monkeypatch.setattr(scoring, "_call_llm", _counting_llm(calls))
-    # mid-tier revenue so all 100 pass the gates and only the Step 4 cap applies
+    # mid-tier revenue so all 100 pass the gate and only the Step 3 cap applies
     companies = [_company(i, "Banking", 200_000_000 + i, "Bank cyber training.") for i in range(100)]
 
     evaluation_log = []
@@ -1109,16 +1109,16 @@ def test_no_industry_match_never_reaches_the_llm(monkeypatch):
     assert len(calls) == 2
 
 
-def _step4_rank(entry: dict) -> int:
-    """Read the Step 4 rank back from the reasoning trace ("ranked #k of N survivors")."""
+def _step3_rank(entry: dict) -> int:
+    """Read the Step 3 rank back from the reasoning trace ("ranked #k of N survivors")."""
     import re
 
     line = next(l for l in entry["reasoning"] if "survivors" in l)
     return int(re.search(r"ranked #(\d+) of", line).group(1))
 
 
-def test_step4_ranks_exact_industry_match_ahead_of_bigger_weak_matches(monkeypatch):
-    """Step 4 priority is industry_score, then revenue_sar: a smaller exact match
+def test_step3_ranks_exact_industry_match_ahead_of_bigger_weak_matches(monkeypatch):
+    """Step 3 priority is industry_score, then pre_filter_score: a smaller exact match
     beats giants that only have a distant (0.25) relation to the target industry."""
     calls = []
     monkeypatch.setattr(scoring, "_call_llm", _counting_llm(calls))
@@ -1140,8 +1140,8 @@ def test_step4_ranks_exact_industry_match_ahead_of_bigger_weak_matches(monkeypat
     assert by_id["SA-100"]["industry_score"] == 1.0 and by_id["SA-100"]["stage"] == "scored"
     assert by_id["SA-101"]["industry_score"] == 0.5 and by_id["SA-101"]["stage"] == "scored"
     assert all(by_id[g["company_id"]]["industry_score"] == 0.25 for g in giants)
-    assert _step4_rank(by_id["SA-100"]) == 1  # exact match first, despite 300x less revenue
-    assert _step4_rank(by_id["SA-101"]) == 2  # adjacent second
+    assert _step3_rank(by_id["SA-100"]) == 1  # exact match first, despite 300x less revenue
+    assert _step3_rank(by_id["SA-101"]) == 2  # adjacent second
     assert len(calls) == 20
 
     # The two companies cut are giants, and they are the two SMALLEST giants:
@@ -1152,7 +1152,7 @@ def test_step4_ranks_exact_industry_match_ahead_of_bigger_weak_matches(monkeypat
     assert all("outside the top 20" in entry["reasoning"][-1] for entry in rank_cut)
 
 
-def test_step4_exact_matches_rank_ahead_of_adjacent_regardless_of_revenue(monkeypatch):
+def test_step3_exact_matches_rank_ahead_of_adjacent_regardless_of_revenue(monkeypatch):
     calls = []
     monkeypatch.setattr(scoring, "_call_llm", _counting_llm(calls))
     exact = [_company(i, "Banking", 1_000_000_000 + i, "Bank cyber training.") for i in range(20)]
@@ -1175,7 +1175,7 @@ def test_step4_exact_matches_rank_ahead_of_adjacent_regardless_of_revenue(monkey
     assert len(calls) == 20
 
 
-def test_step4_uses_revenue_as_tiebreak_within_the_same_industry_score(monkeypatch):
+def test_step3_uses_revenue_as_tiebreak_within_the_same_industry_score(monkeypatch):
     calls = []
     monkeypatch.setattr(scoring, "_call_llm", _counting_llm(calls))
     companies = [_company(i, "Banking", 100_000_000 * (i + 1), "Bank cyber training.") for i in range(25)]
@@ -1192,7 +1192,7 @@ def test_step4_uses_revenue_as_tiebreak_within_the_same_industry_score(monkeypat
     scored = {entry["company_id"] for entry in evaluation_log if entry["stage"] == "scored"}
     assert scored == {c["company_id"] for c in companies[5:]}  # the 20 largest; the 5 smallest are cut
     by_id = {entry["company_id"]: entry for entry in evaluation_log}
-    assert _step4_rank(by_id["SA-024"]) == 1  # largest revenue ranks first among equals
+    assert _step3_rank(by_id["SA-024"]) == 1  # largest revenue ranks first among equals
 
 
 def test_every_revenue_tier_reaches_the_llm_when_industry_matches(monkeypatch):
