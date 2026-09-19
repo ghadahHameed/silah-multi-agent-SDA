@@ -1166,6 +1166,208 @@ def shortlist_key(record: dict) -> tuple:
     )
 
 
+def _stop_for_clarification(
+    companies: list, icp_description: str, industry_source: str, buyer_profile, profile_source: str,
+    evaluation_log: list, log_path: Optional[str],
+) -> None:
+    """Step 0 answered "no category fits": log everyone as not-evaluated, then raise.
+
+    Never run the gates on an empty industry list - Step 2 would pass every
+    company through and the shortlist would be the largest companies by
+    revenue, scored on nothing. Only an inference OUTAGE ("llm_failed")
+    continues past here, with its documented degrade-don't-empty behaviour.
+    """
+    icp = ICPProfile(
+        industries=[],
+        description=icp_description,
+        industry_inference_source=industry_source,
+        buyer_profile=buyer_profile,
+        buyer_profile_source=profile_source,
+    )
+    evaluation_log.extend(_not_evaluated_log_entry(company, icp) for company in companies)
+    if log_path:
+        write_evaluation_log(evaluation_log, log_path)
+    logger.info(
+        "needs clarification: no target industries inferred (%s); %d companies not evaluated, "
+        "no LLM scoring calls",
+        industry_source,
+        len(companies),
+    )
+    raise ClarificationNeeded(
+        icp_description,
+        industry_inference_source=industry_source,
+        buyer_profile=buyer_profile,
+        buyer_profile_source=profile_source,
+    )
+
+
+def _filter_by_location(companies: list, target: str, icp: ICPProfile) -> tuple:
+    """Step 1 - the optional location hard cut, before ANY scoring.
+
+    Returns ``(companies_in_location, log_entries_for_the_rest)``. Matching is
+    case-insensitive on ``location``. Non-dict records pass through here and
+    are recorded as skipped by the pre-filter below.
+    """
+    if not target:
+        return companies, []
+
+    in_location, filtered_out = [], []
+    for company in companies:
+        if not isinstance(company, dict):
+            in_location.append(company)  # the pre-filter below records it as skipped
+            continue
+        location = str(company.get("location") or "").strip()
+        if location.casefold() == target.casefold():
+            in_location.append(company)
+        else:
+            filtered_out.append(
+                _location_filtered_log_entry(
+                    company.get("company_id") or "unknown",
+                    company.get("company_name", ""),
+                    location,
+                    target,
+                    icp,
+                )
+            )
+    logger.info(
+        "location filter: %d companies -> %d in %r (%d excluded before scoring)",
+        len(companies), len(in_location), target, len(filtered_out),
+    )
+    return in_location, filtered_out
+
+
+def _prefilter_candidates(companies: list, icp: ICPProfile, verbose: bool, evaluation_log: list) -> list:
+    """Stage 1 - score every company's local components. No API calls.
+
+    Returns ``[(company, record), ...]``. A record with no company_id, or one
+    whose scoring raises, is logged as "skipped" and left out rather than
+    aborting the batch.
+    """
+    candidates: list[tuple[dict, dict]] = []
+    for company in companies:
+        company_id = company.get("company_id") if isinstance(company, dict) else None
+        company_name = company.get("company_name", "") if isinstance(company, dict) else ""
+
+        if not company_id:
+            logger.warning("skipping record with no company_id")
+            evaluation_log.append(_failure_log_entry("unknown", company_name, "skipped: missing company_id", icp))
+            continue
+
+        issues = validate_company_fields(company)
+        if issues:
+            logger.info("company_id=%s validation notes: %s", company_id, "; ".join(issues))
+
+        try:
+            record = calculate_pre_filter_score(company, icp, verbose=verbose)
+        except Exception as error:  # a single bad record must not lose the batch
+            logger.warning("company_id=%s pre-filter failed: %s", company_id, error.__class__.__name__)
+            evaluation_log.append(
+                _failure_log_entry(company_id, company_name, f"scoring error: {error.__class__.__name__}", icp)
+            )
+            continue
+
+        candidates.append((company, record))
+    return candidates
+
+
+def _apply_industry_gate(candidates: list, icp: ICPProfile) -> tuple:
+    """Step 2 - the industry hard gate. Returns ``(survivors, industry_cut)``.
+
+    Revenue is NOT a gate: a low or missing tier only lowers revenue_score,
+    in the Step 3 blend and in fit_score. When Step 0's call failed outright
+    ("llm_failed") there are no target industries to match, so the gate is
+    skipped rather than cutting every company: an outage degrades the run, it
+    never empties it.
+    """
+    gate_active = bool(icp.industries)
+    if not gate_active:
+        logger.warning(
+            "Step 2 industry gate skipped: no target industries (%s); every candidate passes to the Step 3 cap",
+            icp.industry_inference_source,
+        )
+
+    survivors, industry_cut = [], []
+    for company, record in candidates:
+        if not gate_active:
+            record["reasoning"] = record["reasoning"] + [
+                f"pre-filter: Step 2 industry gate skipped - no target industries "
+                f"({icp.industry_inference_source}); passed through to the Step 3 cap"
+            ]
+            survivors.append((company, record))
+            continue
+
+        passes = (
+            record["industry_score"] > INDUSTRY_NO_MATCH_SCORE
+            and record["industry_score"] >= PREFILTER_MIN_INDUSTRY_SCORE
+        )
+        if passes:
+            survivors.append((company, record))
+        else:
+            record["pre_filter_cut"] = "industry"
+            record["reasoning"] = record["reasoning"] + [
+                f"pre-filtered: Step 2 industry gate failed - industry_score {record['industry_score']} "
+                f"(needs > {INDUSTRY_NO_MATCH_SCORE} and >= {PREFILTER_MIN_INDUSTRY_SCORE}) "
+                f"against {icp.industries}; no LLM call"
+            ]
+            industry_cut.append((company, record))
+    return survivors, industry_cut
+
+
+def _cap_shortlist(survivors: list, prefilter_top_n: int) -> tuple:
+    """Step 3 - the cost guard. Returns ``(shortlist, rank_cut)``.
+
+    Sorts by ``shortlist_key`` (industry_score, then pre_filter_score, then
+    revenue_sar, then company_id) and keeps the top ``prefilter_top_n``, so a
+    500-row dataset costs at most that many API calls. Both groups get a
+    reasoning line saying where they landed and why.
+    """
+    survivors.sort(key=lambda item: shortlist_key(item[1]))
+    shortlist = survivors[:prefilter_top_n]
+    rank_cut = survivors[prefilter_top_n:]
+    capped = len(survivors) > prefilter_top_n
+
+    for rank, (_, record) in enumerate(shortlist, start=1):
+        record["reasoning"] = record["reasoning"] + [
+            f"pre-filter: passed the industry gate; ranked #{rank} of {len(survivors)} survivors "
+            f"by industry_score, then pre_filter_score ({record['revenue_tier']} revenue tier scored, not cut)"
+            + (f" (top {prefilter_top_n})" if capped else " (all survivors go to the LLM)")
+        ]
+    for rank, (_, record) in enumerate(rank_cut, start=prefilter_top_n + 1):
+        record["pre_filter_cut"] = "rank"
+        record["reasoning"] = record["reasoning"] + [
+            f"pre-filtered: passed the industry gate but ranked #{rank} of {len(survivors)} survivors "
+            f"by industry_score, then pre_filter_score, outside the top {prefilter_top_n}; no LLM call"
+        ]
+    return shortlist, rank_cut
+
+
+def _score_shortlist(shortlist: list, icp: ICPProfile, verbose: bool) -> list:
+    """Stage 2 - one LLM call per shortlisted company, concurrent and bounded.
+
+    Returns ``[(company, record), ...]`` with description_score and fit_score
+    filled in. A company whose call fails keeps its record (fit_score None)
+    rather than losing the batch.
+    """
+    if not shortlist:
+        return []
+
+    def _score_one(item: tuple[dict, dict]) -> tuple[dict, dict]:
+        company, record = item
+        try:
+            record = calculate_fit_score(company, icp, record, verbose=verbose)
+        except Exception as error:  # already defensive inside, belt and braces
+            logger.warning("company_id=%s stage 2 failed: %s", record["company_id"], error.__class__.__name__)
+            record["reasoning"] = record["reasoning"] + [f"stage 2 error: {error.__class__.__name__}"]
+        return company, record
+
+    # Independent network waits, so overlap them. Bounded so a burst of
+    # requests doesn't trip the API rate limit; a 429 still retries.
+    workers = max(1, min(LLM_MAX_CONCURRENCY, len(shortlist)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_score_one, shortlist))
+
+
+
 def rank_prospects(
     companies: list,
     icp_description: str,
@@ -1241,38 +1443,15 @@ def rank_prospects(
     icp_industries, industry_source, buyer_profile, profile_source = _resolve_icp(
         icp_industries, buyer_profile, icp_description
     )
+    if evaluation_log is None:
+        evaluation_log = []
+
     if not icp_industries and industry_source != "llm_failed":
-        # Step 0 answered "no category fits": the product text does not say
-        # who buys it. Never run the gates on an empty list - Step 2 would
-        # pass everyone through and the shortlist would be the largest
-        # companies by revenue, scored on nothing. Record every company as
-        # not-evaluated (the log is still written) and hand the question back
-        # to the caller. Only an inference OUTAGE ("llm_failed") continues
-        # past here, with its documented degrade-don't-empty behaviour.
-        if evaluation_log is None:
-            evaluation_log = []
-        icp = ICPProfile(
-            industries=[],
-            description=icp_description,
-            industry_inference_source=industry_source,
-            buyer_profile=buyer_profile,
-            buyer_profile_source=profile_source,
+        _stop_for_clarification(  # raises ClarificationNeeded
+            companies, icp_description, industry_source, buyer_profile, profile_source,
+            evaluation_log, log_path,
         )
-        evaluation_log.extend(_not_evaluated_log_entry(company, icp) for company in companies)
-        if log_path:
-            write_evaluation_log(evaluation_log, log_path)
-        logger.info(
-            "needs clarification: no target industries inferred (%s); %d companies not evaluated, "
-            "no LLM scoring calls",
-            industry_source,
-            len(companies),
-        )
-        raise ClarificationNeeded(
-            icp_description,
-            industry_inference_source=industry_source,
-            buyer_profile=buyer_profile,
-            buyer_profile_source=profile_source,
-        )
+
     icp = build_icp_profile(
         icp_industries,
         icp_description,
@@ -1282,45 +1461,12 @@ def rank_prospects(
     )
     logger.info(
         "icp_industries=%s industry_inference_source=%s buyer_profile_source=%s",
-        icp.industries,
-        industry_source,
-        profile_source,
+        icp.industries, industry_source, profile_source,
     )
-    if evaluation_log is None:
-        evaluation_log = []
 
-    # ----------------------------------------------------------------- #
-    # Step 1 — optional location hard filter, before ANY scoring.
-    # ----------------------------------------------------------------- #
-    location_filtered: list = []
+    # Step 1 - location hard cut, before anything is scored.
     target = (target_location or "").strip()
-    if target:
-        in_location = []
-        for company in companies:
-            if not isinstance(company, dict):
-                in_location.append(company)  # Stage 1 below records it as skipped
-                continue
-            location = str(company.get("location") or "").strip()
-            if location.casefold() == target.casefold():
-                in_location.append(company)
-            else:
-                location_filtered.append(
-                    _location_filtered_log_entry(
-                        company.get("company_id") or "unknown",
-                        company.get("company_name", ""),
-                        location,
-                        target,
-                        icp,
-                    )
-                )
-        logger.info(
-            "location filter: %d companies -> %d in %r (%d excluded before scoring)",
-            len(companies),
-            len(in_location),
-            target,
-            len(location_filtered),
-        )
-        companies = in_location
+    companies, location_filtered = _filter_by_location(companies, target, icp)
 
     # One batched embed up front so the per-company tiebreak/fallback signal
     # is a cache hit rather than 500 individual model calls.
@@ -1329,122 +1475,18 @@ def rank_prospects(
     except Exception as error:  # each company retries on its own below
         logger.warning("batch embedding failed (%s); falling back to per-company", error.__class__.__name__)
 
-    # ----------------------------------------------------------------- #
-    # Stage 1 — description-aware pre-filter across the entire batch.
-    # ----------------------------------------------------------------- #
-    candidates: list[tuple[dict, dict]] = []  # (original company, pre-filter record)
-
-    for company in companies:
-        company_id = company.get("company_id") if isinstance(company, dict) else None
-        company_name = company.get("company_name", "") if isinstance(company, dict) else ""
-
-        if not company_id:
-            logger.warning("skipping record with no company_id")
-            evaluation_log.append(_failure_log_entry("unknown", company_name, "skipped: missing company_id", icp))
-            continue
-
-        issues = validate_company_fields(company)
-        if issues:
-            logger.info("company_id=%s validation notes: %s", company_id, "; ".join(issues))
-
-        try:
-            record = calculate_pre_filter_score(company, icp, verbose=verbose)
-        except Exception as error:  # a single bad record must not lose the batch
-            logger.warning("company_id=%s pre-filter failed: %s", company_id, error.__class__.__name__)
-            evaluation_log.append(
-                _failure_log_entry(company_id, company_name, f"scoring error: {error.__class__.__name__}", icp)
-            )
-            continue
-
-        candidates.append((company, record))
-
-    # ----------------------------------------------------------------- #
-    # Step 2 — the industry hard gate; then Step 3 ranks survivors by
-    # industry_score (exact first) with pre_filter_score as the tie-breaker.
-    # A company failing the gate never reaches the LLM, whatever its
-    # description similarity. Revenue is NOT a gate: a low or missing tier
-    # only lowers revenue_score, in the Step 3 blend and in fit_score.
-    # ----------------------------------------------------------------- #
-    industry_cut: list[tuple[dict, dict]] = []
-    survivors: list[tuple[dict, dict]] = []
-    # Only an inference OUTAGE ("llm_failed") reaches here with no target
-    # industries - an empty successful answer raised ClarificationNeeded
-    # above. With nothing to match, Step 2 is skipped rather than cutting
-    # every company: an API outage degrades the run, it never empties it.
-    industry_gate_active = bool(icp.industries)
-    if not industry_gate_active:
-        logger.warning(
-            "Step 2 industry gate skipped: no target industries (%s); every candidate passes to the Step 3 cap",
-            icp.industry_inference_source,
-        )
-    for company, record in candidates:
-        if not industry_gate_active:
-            record["reasoning"] = record["reasoning"] + [
-                f"pre-filter: Step 2 industry gate skipped - no target industries "
-                f"({icp.industry_inference_source}); passed through to the Step 3 cap"
-            ]
-        industry_passes = (
-            record["industry_score"] > INDUSTRY_NO_MATCH_SCORE
-            and record["industry_score"] >= PREFILTER_MIN_INDUSTRY_SCORE
-        )
-        if industry_gate_active and not industry_passes:
-            record["pre_filter_cut"] = "industry"
-            record["reasoning"] = record["reasoning"] + [
-                f"pre-filtered: Step 2 industry gate failed - industry_score {record['industry_score']} "
-                f"(needs > {INDUSTRY_NO_MATCH_SCORE} and >= {PREFILTER_MIN_INDUSTRY_SCORE}) "
-                f"against {icp.industries}; no LLM call"
-            ]
-            industry_cut.append((company, record))
-        else:
-            survivors.append((company, record))
-
-    survivors.sort(key=lambda item: shortlist_key(item[1]))
-    shortlist = survivors[:prefilter_top_n]
-    rank_cut = survivors[prefilter_top_n:]
-    capped = len(survivors) > prefilter_top_n
-    for rank, (_, record) in enumerate(shortlist, start=1):
-        record["reasoning"] = record["reasoning"] + [
-            f"pre-filter: passed the industry gate; ranked #{rank} of {len(survivors)} survivors "
-            f"by industry_score, then pre_filter_score ({record['revenue_tier']} revenue tier scored, not cut)"
-            + (f" (top {prefilter_top_n})" if capped else " (all survivors go to the LLM)")
-        ]
-    for rank, (_, record) in enumerate(rank_cut, start=prefilter_top_n + 1):
-        record["pre_filter_cut"] = "rank"
-        record["reasoning"] = record["reasoning"] + [
-            f"pre-filtered: passed the industry gate but ranked #{rank} of {len(survivors)} survivors "
-            f"by industry_score, then pre_filter_score, outside the top {prefilter_top_n}; no LLM call"
-        ]
+    # Stage 1 - local components for everyone, then Step 2 gate, then Step 3 cap.
+    candidates = _prefilter_candidates(companies, icp, verbose, evaluation_log)
+    survivors, industry_cut = _apply_industry_gate(candidates, icp)
+    shortlist, rank_cut = _cap_shortlist(survivors, prefilter_top_n)
     pre_filtered = industry_cut + rank_cut
 
     logger.info(
         "pre-filter: %d candidates -> %d pass the industry gate -> %d shortlisted "
         "for %s (target industries: %s)",
-        len(candidates),
-        len(survivors),
-        len(shortlist),
-        OPENAI_MODEL,
-        icp.industries,
+        len(candidates), len(survivors), len(shortlist), OPENAI_MODEL, icp.industries,
     )
-
-    # ----------------------------------------------------------------- #
-    # Stage 2 — one LLM call per shortlisted company (concurrent, bounded).
-    # ----------------------------------------------------------------- #
-    def _score_one(item: tuple[dict, dict]) -> tuple[dict, dict]:
-        company, record = item
-        try:
-            record = calculate_fit_score(company, icp, record, verbose=verbose)
-        except Exception as error:  # already defensive inside, belt and braces
-            logger.warning("company_id=%s stage 2 failed: %s", record["company_id"], error.__class__.__name__)
-            record["reasoning"] = record["reasoning"] + [f"stage 2 error: {error.__class__.__name__}"]
-        return company, record
-
-    if shortlist:
-        # Independent network waits, so overlap them. Bounded so a burst of
-        # requests doesn't trip the API rate limit; a 429 still retries.
-        workers = max(1, min(LLM_MAX_CONCURRENCY, len(shortlist)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            scored = list(pool.map(_score_one, shortlist))
-    else:
+    if not shortlist:
         # Nothing survived the gates: a valid outcome (a product can genuinely
         # have no fit in a city), not an error. No Stage 2 call is made, and
         # every company is still logged below with the gate that cut it.
@@ -1453,10 +1495,12 @@ def rank_prospects(
             len(candidates),
             f"target_location={target!r}" if target else "no target_location",
         )
-        scored = []
+
+    # Stage 2 - the only step that calls the API.
+    scored = _score_shortlist(shortlist, icp, verbose)
 
     # Only records that actually reached "scored" can be ranked or selected;
-    # the belt-and-braces path above leaves fit_score None.
+    # a failed Stage 2 call leaves fit_score None.
     ranked = sorted(
         (item for item in scored if item[1]["fit_score"] is not None),
         key=lambda item: item[1]["fit_score"],
@@ -1465,17 +1509,12 @@ def rank_prospects(
     top = ranked[:top_n]
     selected_ids = {record["company_id"] for _, record in top}
 
+    # The audit trail, in reading order: scored -> pre-filtered -> location-filtered.
+    # Nothing is silently dropped; every cut company carries the gate that cut it.
     for _, record in scored:
         evaluation_log.append({**record, "selected": record["company_id"] in selected_ids})
-
-    # Companies cut before the LLM still belong in the audit trail, with their
-    # components, the gate that cut them (pre_filter_cut) and an explicit
-    # reason line, so nothing is silently dropped.
     for _, record in pre_filtered:
         evaluation_log.append({**record, "selected": False})
-
-    # Location-excluded companies go last so the JSONL reads
-    # scored -> pre-filtered -> location-filtered.
     evaluation_log.extend(location_filtered)
 
     if log_path:
