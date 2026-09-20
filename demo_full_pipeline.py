@@ -16,7 +16,7 @@ recipient of every actual send is the demo inbox and nothing else.
 Nothing here reimplements the pipeline. It calls the same functions the
 production entry points call: ``orchestrator.run_pipeline`` (Agent 1 ->
 ``adapt_agent1_output`` -> Agent 2 -> Agent 3), and ``send_outreach``'s own
-credential check plus ``outreach_agent.send_actual_email`` for delivery. No
+credential check and its ``send_actual_email`` for delivery. No
 mocks, no fakes, real API calls.
 
 Run with:  python demo_full_pipeline.py
@@ -28,7 +28,6 @@ import sys
 
 from dotenv import load_dotenv
 
-import outreach_agent
 import send_outreach
 from orchestrator import contact_email, run_pipeline
 from qualification_agent import DEFAULT_LOG_PATH, DEFAULT_PROSPECTS_CSV
@@ -203,10 +202,12 @@ def review_and_send(result: dict) -> tuple:
             skipped += 1
             continue
 
-        # The recipient is DEMO_RECIPIENT_EMAIL, never real_address. This is the
+        # send_outreach.py's own sending function, reached through that module so
+        # this demo and the production send path are provably the same code.
+        # The recipient is DEMO_RECIPIENT_EMAIL, never real_address: this is the
         # one line that decides where the mail goes, and it does not consult the
         # dataset at all.
-        delivered = outreach_agent.send_actual_email(
+        delivered = send_outreach.send_actual_email(
             sender, password, DEMO_RECIPIENT_EMAIL, draft["email_subject"], draft["email_body"]
         )
         if delivered:
