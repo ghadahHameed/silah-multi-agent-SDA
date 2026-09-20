@@ -230,34 +230,51 @@ backoff, but never retries a missing API key, because that fails identically eve
 
 ## 6. The live demo
 
-The scenario that proves the revenue fix, run end to end against the real API.
+All three agents, run end to end against the real API and the real 500-company dataset. Every
+company named below is genuinely in the data.
 
-**Product:** *FrameFlow*, a B2B platform for photography teams — tethered studio capture,
-AI-assisted culling, client proofing galleries, shoot scheduling.
+**Product:** a B2B platform that trains employees on cybersecurity awareness, phishing risks
+and security best practices. **Target city:** Riyadh.
 
-**Added to the dataset:** *Gdo and Friends*, a Riyadh commercial photography and imaging
-company. Revenue 42M SAR, which is the **lowest** tier in the system.
+**The funnel:** 500 companies loaded → 213 in Riyadh → 92 with an industry match → 20 scored
+by the LLM. Agent 2 inferred four target industries on its own: Cybersecurity, Information
+Technology, Software, Technology.
 
-**Result:**
+**The shortlist:**
 
-| Rank | Company | Fit | Revenue tier |
+| Rank | Company | Fit | Contact |
 |---|---|---|---|
-| **1** | **Gdo and Friends** | **0.79** | **low** |
-| 2 | Quant | 0.52 | mid |
-| 3 | Smart Holdings 39 | 0.49 | top |
-| 4 | Ejada Systems | 0.49 | top |
-| 5 | stc group subsidiaries | 0.49 | top |
+| 1 | solutions by stc | 0.98 | flagged for research |
+| 2 | Elm Company | 0.96 | flagged for research |
+| 3 | Smart Holdings 39 | 0.96 | flagged for research |
+| 4 | Ejada Systems | 0.92 | on file |
+| 5 | MIS | 0.92 | on file |
 
-The smallest company on the list won, by a wide margin, on the strength of a perfect industry
-match and a perfect description score. Under the old hard revenue gate it would have been
-discarded before the model ever read its description.
+Five IT and technology services companies. No banks, no telcos, nothing that got there on
+size alone.
 
-Agent 3 then drafted an email to it, which was really delivered. Two of the five companies
-had no address on file and were correctly flagged for human research rather than being mailed
-the placeholder text.
+**The point to make from the scored 20.** Of the twenty companies that reached LLM scoring,
+**five are in the lowest revenue tier** — every one of which the old hard revenue gate would
+have discarded before the model read a word of their description. Two of those five are the
+purest cybersecurity firms in the dataset:
 
-**This is the demo to show live if there is time.** It is fast, the outcome is visibly
-counterintuitive, and it lands the whole argument about fit versus size in one screen.
+| Company | Industry | Revenue tier | Description score | Fit |
+|---|---|---|---|---|
+| Sirar by stc | Cybersecurity | **low** | 0.85 | 0.73 |
+| Cyberani | Cybersecurity | **low** | 0.80 | 0.71 |
+
+Their description scores are among the highest in the entire set, beaten only by the
+top-ranked companies. They are small, so they do not win outright, and that is correct: the
+system weighs relevance against reach rather than picking one and ignoring the other. What
+changed is that they are now *in the conversation* instead of being invisible.
+
+**Agent 3's output:** two emails drafted, three companies flagged for contact research because
+no address was on file. Nothing was sent. The three without addresses were correctly *not*
+mailed the placeholder text Agent 2 writes into that field, which is a specific trap the
+adapter between the two agents exists to catch.
+
+**This is the demo to show live if there is time.** The whole run is a single command, and the
+three-cybersecurity-firms detail lands the fit-versus-size argument on one screen.
 
 ---
 
@@ -291,7 +308,8 @@ least interesting framing and every team does it. Better:
 4. **Three more times we were wrong.** The embeddings measuring nothing, the revenue gate
    excluding the best matches, the vague input producing confident nonsense. Each with its
    before/after number.
-5. **The demo.** Gdo and Friends, the smallest company, winning.
+5. **The demo.** The live run: five IT companies, no banks, and three cybersecurity
+   specialists back in the scored set that the old revenue gate would have thrown out.
 6. **What makes it trustworthy.** 21-call cost ceiling, full audit trail, injection defenses,
    drafts-never-sends, 156 tests.
 7. **Close on the thesis.** Anyone can generate emails. The value is in being able to defend
