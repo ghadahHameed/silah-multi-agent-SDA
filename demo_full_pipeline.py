@@ -6,12 +6,19 @@ sent.
 
 DEMO MODE — read this before running it in front of anyone:
 
-Every email this script sends goes to ``SILAH_SMTP_SENDER_EMAIL``, the address
-in .env, which is also the address it sends *from*. It never mails the company
-addresses that come out of the dataset, even though it shows them, because the
-point of the demo is to watch a real message arrive in a real inbox without
-contacting a real company. The real address is printed for realism only; the
-recipient of every actual send is the demo inbox and nothing else.
+Every email this script sends goes to one address you configure, never to the
+company addresses that come out of the dataset. Those are shown in each draft
+for realism and are never used as a recipient. Two .env variables decide where
+the mail actually lands:
+
+* ``DEMO_RECIPIENT_EMAIL_OVERRIDE`` — if set, this is the recipient. Use it to
+  stand in for a company inbox when you want the demo to look like real
+  outreach arriving somewhere other than your own mailbox.
+* ``SILAH_SMTP_SENDER_EMAIL`` — the fallback when no override is set, and also
+  the address everything is sent *from*, so a plain run mails you.
+
+Whichever resolves, the script prints it at startup and again on every draft,
+and refuses to run at all if the resolved recipient is empty.
 
 Nothing here reimplements the pipeline. It calls the same functions the
 production entry points call: ``orchestrator.run_pipeline`` (Agent 1 ->
@@ -34,10 +41,13 @@ from qualification_agent import DEFAULT_LOG_PATH, DEFAULT_PROSPECTS_CSV
 
 load_dotenv()
 
-# Where every email in this demo actually goes. Read from the environment, never
-# written down here, and deliberately the same address the mail is sent from, so
-# a demo run is always a message to yourself.
-DEMO_RECIPIENT_EMAIL = os.getenv("SILAH_SMTP_SENDER_EMAIL", "").strip()
+# Where every email in this demo actually goes. Both come from the environment;
+# no address is ever written down here. The override wins when it is set, so a
+# demo can be pointed at a stand-in "company" inbox; otherwise the mail goes to
+# the sending account itself, which makes a run a message to yourself.
+DEMO_RECIPIENT_OVERRIDE = os.getenv("DEMO_RECIPIENT_EMAIL_OVERRIDE", "").strip()
+DEMO_SENDER_EMAIL = os.getenv("SILAH_SMTP_SENDER_EMAIL", "").strip()
+DEMO_RECIPIENT_EMAIL = DEMO_RECIPIENT_OVERRIDE or DEMO_SENDER_EMAIL
 
 CITIES = ("Riyadh", "Jeddah", "Dammam")
 TOP_N_MIN, TOP_N_MAX, TOP_N_DEFAULT = 1, 5, 3
@@ -94,6 +104,14 @@ def collect_inputs() -> dict:
     print("=" * 72)
     print("SILAH - full pipeline demo")
     print("=" * 72)
+    # Say where the mail goes before anyone types anything, so nobody has to
+    # infer it from the approval prompt later.
+    print(f"Approved drafts will be sent to: {DEMO_RECIPIENT_EMAIL}")
+    if DEMO_RECIPIENT_OVERRIDE:
+        print("  via DEMO_RECIPIENT_EMAIL_OVERRIDE, standing in for a company inbox")
+    else:
+        print("  the sending account itself, so this run mails you")
+    print()
     return {
         "product_name": ask("Product name"),
         "product_description": ask("Product description"),
@@ -226,12 +244,17 @@ def review_and_send(result: dict) -> tuple:
 def main() -> None:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
+    # The resolved recipient is what matters: an override that is set but blank
+    # falls back, and only an empty final answer stops the run.
     if not DEMO_RECIPIENT_EMAIL:
-        print("SILAH_SMTP_SENDER_EMAIL is not set in .env.")
+        print("No demo recipient is configured, so nothing could be sent.")
         print()
-        print("This demo sends every email to that address (it is both the sender")
-        print("and the recipient, so a run mails you rather than any real company).")
-        print("Set it in .env, together with SILAH_SMTP_APP_PASSWORD, and run again.")
+        print("Set one of these in .env:")
+        print("  SILAH_SMTP_SENDER_EMAIL         the sending account; mail goes to you")
+        print("  DEMO_RECIPIENT_EMAIL_OVERRIDE   optional, stands in for a company inbox")
+        print()
+        print("SILAH_SMTP_SENDER_EMAIL is needed either way, together with")
+        print("SILAH_SMTP_APP_PASSWORD, because it is the account that sends.")
         sys.exit(1)
 
     answers = collect_inputs()
@@ -268,3 +291,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nStopped. Nothing further was sent.")
         sys.exit(130)
+    except EOFError:
+        # stdin closed mid-question: this script is interactive, so say that
+        # plainly rather than dumping a traceback.
+        print("\nInput ended before the demo finished. Nothing further was sent.")
+        print("Run it in a terminal where you can answer the questions.")
+        sys.exit(1)
