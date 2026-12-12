@@ -376,10 +376,12 @@ class FakeAgent3:
         self.calls = []
 
     def __call__(self, contact, product_name, sender_name, sender_company, sender_email,
-                 sender_phone, app_password="", *, dry_run=True, approve=None):
+                 sender_phone, app_password="", *, dry_run=True, approve=None,
+                 product_description=""):
         self.calls.append({
             "contact": contact,
             "product_name": product_name,
+            "product_description": product_description,
             "sender": (sender_name, sender_company, sender_email, sender_phone),
             "app_password": app_password,
             "dry_run": dry_run,

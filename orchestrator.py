@@ -34,6 +34,7 @@ from dotenv import load_dotenv
 
 from outreach_agent import ContactResearch, OutreachResult, run_outreach_agent
 from product_agent import Agent1Output, analyze_product
+from prospect_loader import load_prospects
 from qualification_agent import DEFAULT_LOG_PATH, DEFAULT_PROSPECTS_CSV, qualify_prospects
 from scoring_config import OPENAI_MODEL as AGENT2_MODEL
 
@@ -119,16 +120,26 @@ def contact_email(company: dict) -> Optional[str]:
     return value
 
 
-def adapt_agent2_company(company: dict) -> ContactResearch:
+def adapt_agent2_company(company: dict, profile: Optional[dict] = None) -> ContactResearch:
     """Maps one entry of Agent 2's ``companies`` list to Agent 3's input.
 
     Agent 2's handoff carries ``company_id``, ``company_name`` and ``email``;
     Agent 3's ``ContactResearch`` wants the first two plus ``company_email``
-    and a ``research_status``. ``fit_score``, ``match_level`` and ``reason``
-    have no counterpart and are deliberately not forced into one - Agent 3
-    writes from the product and the company, not from Agent 2's scoring.
+    and a ``research_status``. Agent 2's ``reason`` (why the company could
+    buy) goes across as ``fit_reason``; ``fit_score`` and ``match_level``
+    stay behind, so the email never talks about scores.
+
+    ``profile`` is the company's dataset row (``industry``,
+    ``business_description``, ``website``). Agent 2's handoff does not carry
+    them, and without them Agent 3 had only a company name to write from.
     """
     email = contact_email(company)
+    profile = profile or {}
+
+    def _text(value) -> Optional[str]:
+        value = str(value or "").strip()
+        return value or None
+
     return ContactResearch(
         company_id=str(company.get("company_id") or "unknown"),
         company_name=str(company.get("company_name") or ""),
@@ -136,22 +147,52 @@ def adapt_agent2_company(company: dict) -> ContactResearch:
         # Agent 2 looked the address up in the dataset; nobody researched a
         # missing one yet, which is exactly what Agent 3 flags for review.
         research_status="found_in_dataset" if email else "no_contact_on_file",
+        industry=_text(profile.get("industry")),
+        business_description=_text(profile.get("business_description")),
+        website=_text(profile.get("website")),
+        fit_reason=_text(company.get("reason")),
     )
 
 
-def run_outreach(result: dict, *, dry_run: bool = True, approve=None, app_password: str = "") -> list:
+def load_company_profiles(csv_path: str) -> dict:
+    """``company_id`` -> dataset row, for the details Agent 2 does not hand on.
+
+    Best effort: a dataset that cannot be read again costs the emails some
+    specificity, not the run, so this returns {} instead of raising.
+    """
+    try:
+        return {str(row.get("company_id")): row for row in load_prospects(csv_path)}
+    except Exception as error:
+        logger.warning("could not load company profiles from %s (%s); Agent 3 writes from names only",
+                       csv_path, error.__class__.__name__)
+        return {}
+
+
+def run_outreach(
+    result: dict,
+    *,
+    dry_run: bool = True,
+    approve=None,
+    app_password: str = "",
+    company_profiles: Optional[dict] = None,
+) -> list:
     """Run Agent 3 over the companies in a finished pipeline result.
 
     Returns one ``OutreachResult`` dict per company, in the same order.
     ``dry_run`` defaults to True: emails are drafted for review, nothing is
     sent and nothing is asked on stdin (rule 4). The sender block comes from
     Agent 1's ``sender_info``, which is what it was carried through for.
+
+    ``company_profiles`` (``company_id`` -> dataset row, see
+    ``load_company_profiles``) gives Agent 3 each company's industry and
+    description. Without it the emails are written from names alone.
     """
     try:
         sender = result["sender_info"]
         product_name = result["product"]["name"]
         companies = result["companies"]
-    except (KeyError, TypeError) as error:
+        product_description = (result["product"] or {}).get("description") or ""
+    except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(
             "run_outreach expects a result from run_pipeline (needs sender_info, "
             f"product.name and companies); got {error}"
@@ -159,7 +200,8 @@ def run_outreach(result: dict, *, dry_run: bool = True, approve=None, app_passwo
 
     outreach: list = []
     for company in companies:
-        contact = adapt_agent2_company(company)
+        profile = (company_profiles or {}).get(str(company.get("company_id")))
+        contact = adapt_agent2_company(company, profile)
         try:
             record = run_outreach_agent(
                 contact,
@@ -171,6 +213,7 @@ def run_outreach(result: dict, *, dry_run: bool = True, approve=None, app_passwo
                 app_password,
                 dry_run=dry_run,
                 approve=approve,
+                product_description=product_description,
             )
         except Exception as error:
             # Agent 3 already degrades a failed draft to REVIEW on its own; this
@@ -323,7 +366,9 @@ def run_pipeline(
 
     if outreach and result["companies"]:
         # Drafts only. Nothing here can send an email or block on stdin.
-        result["outreach"] = run_outreach(result, dry_run=True)
+        result["outreach"] = run_outreach(
+            result, dry_run=True, company_profiles=load_company_profiles(csv_path)
+        )
     elif outreach:
         logger.info("Agent 3 skipped: Agent 2 returned no companies (%s)", result["status"])
     return result

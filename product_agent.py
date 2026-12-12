@@ -4,7 +4,7 @@ import os
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 from langchain_openai import ChatOpenAI
-from tenacity import retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential_jitter
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
 
 from ratelimit import LIMITER
 
@@ -159,10 +159,16 @@ def _get_model():
 # Retry policy matched to Agent 2's: three attempts with exponential backoff
 # and jitter, but never retry a missing key, which is a config error that
 # will fail identically every time.
+#
+# Retry on ProductAnalysisError (every wrapped API failure) rather than "not
+# RuntimeError": ProductAnalysisError *is* a RuntimeError, so the old
+# predicate excluded it and a single 429 ended the run after one attempt.
+# reraise=True hands the caller the ProductAnalysisError, not a RetryError.
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential_jitter(initial=1, max=10),
-    retry=retry_if_not_exception_type(RuntimeError),
+    retry=retry_if_exception_type(ProductAnalysisError),
+    reraise=True,
 )
 def _invoke_model(prompt: str):
     """One model call, rate-limited and retried.

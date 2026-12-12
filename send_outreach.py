@@ -28,12 +28,9 @@ import sys
 
 from dotenv import load_dotenv
 
-from outreach_agent import send_actual_email
+from outreach_agent import PLACEHOLDER_PASSWORDS, send_actual_email
 
 load_dotenv()
-
-PLACEHOLDER_PASSWORDS = {"", "DUMMY_PASSWORD", "changeme", "sk-...", "..."}
-
 
 def load_drafts(path: str) -> list:
     """The DRAFT records from a saved run_pipeline result.
