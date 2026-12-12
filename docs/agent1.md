@@ -128,7 +128,7 @@ Agent 1 produces:
 - `sender_info`
 - `search_preferences`
 
-In the full pipeline, `orchestrator.adapt_agent1_output` decides what actually reaches Agent 2 (see [README.md](README.md#orchestration-rules)):
+In the full pipeline, `orchestrator.adapt_agent1_output` decides what actually reaches Agent 2 (see [README.md](architecture.md#orchestration-rules)):
 
 - `buyer_profile` is passed as-is.
 - `search_preferences.preferred_city` becomes Agent 2's `target_location`, and `requested_company_count` becomes `top_n`, clamped to 1–5.

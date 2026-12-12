@@ -1,214 +1,249 @@
-# SILAH — Agent 1 → Agent 2 → Agent 3 pipeline
+# SILAH: Multi-Agent B2B Outreach System
 
-This branch holds all three agents' code side by side plus the orchestration layer that
-connects them. Each agent is documented in its own file:
+[English](README.md) | [العربية](README.ar.md)
 
-- [README_agent1.md](README_agent1.md) — Agent 1, Prospect Discovery (`product_agent.py`)
-- [README_agent2.md](README_agent2.md) — Agent 2, Qualification & Prioritization (`qualification_agent.py`, `scoring.py`)
-- [README_agent3.md](README_agent3.md) — Agent 3, Outreach (`outreach_agent.py`, `send_outreach.py`)
+A multi-agent AI system that turns a product description into personalized B2B outreach emails for Saudi companies. It works out which industries buy the product, ranks 500 companies by how well they fit, and drafts an email for each of the best matches. A person reviews every draft, and nothing is sent without their approval.
 
-`database.py` (Agent 1's Supabase persistence helpers) is here too. Nothing in the pipeline
-imports it and it needs its own `SUPABASE_URL` / `SUPABASE_KEY`, so it is optional.
+Built with Python, LangChain, the OpenAI API, Sentence Transformers and Pydantic.
 
-## Pipeline
+**Project Status:** Functional MVP
 
-```
-user input (product + sender + search preferences)
-        ↓
-Agent 1  product_agent.analyze_product         -> Agent1Output
-        ↓  orchestrator.adapt_agent1_output    (the ONLY place Agent 1's schema is reshaped)
-Agent 2  qualification_agent.qualify_prospects -> ranked companies
-        ↓  orchestrator.assemble_result        (adds sender_info + product back in)
-        ↓  orchestrator.adapt_agent2_company   (the ONLY place Agent 2's schema is reshaped)
-Agent 3  outreach_agent.run_outreach_agent     -> one drafted email per company
-```
+*SILAH (صلة) is Arabic for "connection".*
 
-Entry point: `orchestrator.run_pipeline(...)` takes exactly Agent 1's inputs and runs all
-three agents, returning the combined result (`companies` from Agent 2, `outreach` from Agent
-3, plus `sender_info` and `product`). Pass `outreach=False` to stop after Agent 2.
-`python demo_pipeline_run.py` runs the sample cyber-training product end to end and prints
-the funnel, the shortlist, the drafts and the pass-through checks.
-`python demo_full_pipeline.py` is the interactive version that goes on to review and send
-(see *Review, approval and sending* below, and `HOW_TO_RUN_DEMO.md`).
+## Problem Statement
 
-## Orchestration rules
+Outbound B2B sales is mainly a targeting problem. Writing an email is the easy part. The hard part is deciding which companies to write to. Many tools end up ranking by company size, so the shortlist fills with the biggest banks and telecom companies whatever the product is. Doing it by hand takes a long time: understand who buys the product, filter companies by city, read each company's description, rank them, then write a tailored email to each one.
 
-1. **Agent 2 infers its own target industries.** `adapt_agent1_output` deliberately does not
-   forward Agent 1's `icp_industries`. Agent 2's Step 0 (`scoring._resolve_icp` →
-   `_infer_icp_strict`) runs on the raw product description exactly as it does when Agent 2 is
-   used alone. Agent 1's list is still kept on the result under `agent1_output` for anyone who
-   needs it; it just never reaches Agent 2's industry gate. (With Agent 1's broader list pinned
-   the gate passed ~480/500 companies and the shortlist became the largest banks by revenue.)
-2. **Clarification short-circuit.** If Agent 1 returns `status == "needs_clarification"` the
-   pipeline stops there: the result carries Agent 1's `clarification_question` and
-   `qualify_prospects` is never called. Agent 2 runs only when Agent 1's status is `"ready"`.
-   Agent 2's own `needs_clarification` is surfaced the same way (`stopped_at == "agent2"`).
-   In both cases, and when Agent 2 returns no companies, Agent 3 is never called.
-3. **`sender_info` is an opaque pass-through as far as Agent 2 is concerned.** It has no home
-   in Agent 2's parameters and is not forced into one: the orchestrator copies it from Agent 1's
-   output straight onto the final result, untouched — including on a run that stops early.
-   Agent 3 then uses it to sign the emails.
-4. **Agent 3 drafts, it does not send.** `run_pipeline` always calls it with `dry_run=True`, so
-   a pipeline run produces reviewable drafts (`outreach_status: "DRAFT"`) and never touches SMTP
-   or stdin. Sending is a deliberate second step — see *Review, approval and sending* below.
-   The lowest-level one is `orchestrator.run_outreach(result, dry_run=False, approve=...,
-   app_password=...)`, which goes through Agent 3's approval callback (defaulting to a stdin
-   prompt) before `smtplib` is involved at all.
+## Solution
 
-Field mapping (`adapt_agent1_output`):
+SILAH runs three AI agents one after the other:
 
-| Agent 1 (`Agent1Output`)                      | Agent 2 (`qualify_prospects`) |
-|-----------------------------------------------|-------------------------------|
-| *(not in the output; the raw input text)*     | `icp_description`             |
-| `search_preferences.preferred_city`           | `target_location`             |
-| `search_preferences.requested_company_count`  | `top_n`, clamped to 1–5       |
-| `buyer_profile`                               | `buyer_profile` (as-is)       |
-| `icp_industries`                              | **not passed** (rule 1)       |
-| `sender_info`, `status`, `clarification_question` | not passed (carried by the orchestrator) |
+- **Agent 1, Prospect Discovery:** reads the product and describes the ideal buyer. If the description is too vague, it asks one clarifying question instead of guessing.
+- **Agent 2, Qualification & Prioritization:** filters the 500 companies by city and industry, then scores the remaining ones. Two parts of the score are fixed rules (industry and revenue) and one is an AI judgment (does this company's business need the product?). Every company gets a written reason, including the ones it rejected.
+- **Agent 3, Outreach:** writes one tailored email per shortlisted company, based on what the company does and why it fits. It only uses facts from the inputs.
+- **Human-in-the-loop:** the emails are drafts. A person reviews them and approves each one before it is sent.
 
-Field mapping (`adapt_agent2_company`):
+> ⚠️ **Note:** The fit score is an estimate of how well a company matches a product, based on the dataset. It does not predict whether a company will reply or buy.
 
-| Agent 2 (`companies` entry)   | Agent 3 (`ContactResearch`) |
-|-------------------------------|------------------------------|
-| `company_id`                  | `company_id`                 |
-| `company_name`                | `company_name`               |
-| `email`                       | `company_email`, **but only if it is a real address** |
-| *(derived)*                   | `research_status`            |
-| `reason`                      | `fit_reason`                 |
-| *(dataset row, by `company_id`)* | `industry`, `business_description`, `website` |
-| `fit_score`, `match_level`    | not passed (an email never talks about scores) |
+## How It Works
 
-That `email` caveat matters: when a company has no address on file, Agent 2 puts a
-human-review sentence in the field rather than leaving it blank. `orchestrator.contact_email`
-checks the shape of the value, so Agent 3 receives `None` and flags the company for review
-instead of trying to mail a sentence.
-
-## Configuration
-
-One `.env` in the project root, read by all three agents (see `.env.example`):
-
-```
-SILAH_OPENAI_API_KEY=sk-...      # required by all three agents
-OPENAI_MODEL=gpt-5.6-luna        # Agents 1 and 3 read this; Agent 2 uses scoring_config.OPENAI_MODEL (same value)
-# OPENAI_BASE_URL=               # optional custom endpoint (the OpenAI SDK's own variable name)
-# SUPABASE_URL= / SUPABASE_KEY=  # only for database.py, not used by the pipeline
+```mermaid
+flowchart TD
+    A["Product, sender details, city, number of companies"] --> B["Agent 1: Prospect Discovery<br/>buyer profile, or a clarifying question"]
+    B --> C["Agent 2: Qualification & Prioritization<br/>500 companies → city → industry → top 20 → AI scoring"]
+    C --> D["Agent 3: Outreach<br/>one tailored draft per company"]
+    D --> E{"Human review"}
+    E -- Approve --> F["Email sent"]
+    E -- Reject --> G["Not sent, decision logged"]
 ```
 
-`OPENAI_MODEL` here must match `scoring_config.OPENAI_MODEL`; the orchestrator logs a warning
-at import if they differ.
+Agent 2's fit score:
 
-Optional variables (the last two rows are not in `.env.example` yet):
+```
+fit_score = 0.30 × industry_score     (rule-based)
+          + 0.30 × revenue_score      (rule-based)
+          + 0.40 × description_score  (AI judgment)
+```
 
-| Variable | Used by | Effect |
-|---|---|---|
-| `SILAH_MAX_REQUESTS_PER_MINUTE` | `ratelimit.py` | Shared request budget (see *Rate limiting*) |
-| `SILAH_SMTP_SENDER_EMAIL`, `SILAH_SMTP_APP_PASSWORD` | `send_outreach.py`, `demo_full_pipeline.py` | Sending account; only needed to send |
-| `DEMO_RECIPIENT_EMAIL_OVERRIDE` | `demo_full_pipeline.py` | Where approved demo mail goes (default: the sending account) |
-| `SILAH_SMTP_HOST`, `SILAH_SMTP_PORT` | `outreach_agent.send_actual_email` | Override the SMTP server picked from the sender's domain |
-| `SILAH_REVIEW_REASON_STYLE` | `review_package.py` | `template` skips the LLM rewrite of `selection_reason` |
+Only the 20 strongest candidates go to the AI scoring step, so a run costs about the same whatever the size of the dataset.
 
-## Rate limiting
+## Example
 
-All three agents call the same API with the same key, so they share one budget:
-`ratelimit.LIMITER`, a single instance imported by each (`test_ratelimit.py` asserts all three
-agents hold the same object). The rule is one sentence long, which is the point: **no more
-than N requests in any 60-second window**, where N is `SILAH_MAX_REQUESTS_PER_MINUTE`
-(default 60). A call takes a slot if the window has room, otherwise it sleeps exactly until
-the oldest call ages out. An unset value uses the default, a non-numeric one falls back to
-the default with a logged warning, `0` disables waiting, and a negative value is treated as `0`.
+A real run. The sender details are fictional, and nothing was sent.
 
-A full pipeline run makes about 22 calls, comfortably under the default, so in practice
-nothing waits. The review package adds at most one call per shortlisted company (≤ 5), through
-the same limiter. Throttling only starts on a run big enough to actually risk a 429.
+**Input:** *CyberAware*: a B2B platform that helps organizations train employees on cybersecurity awareness, phishing risks, and security best practices. City: Riyadh. Companies: 5.
 
-Rate limiting does not replace retry, it complements it. The limiter stops *us* sending too
-fast; the `tenacity` retry on each call site handles the 429 that still arrives when something
-else is sharing the key. Every agent call site has both, with the same policy: three attempts,
-exponential backoff with jitter, and no retry on a missing key, which would fail identically
-every time. The one exception is the review package's `selection_reason` rewrite, which is
-rate-limited but deliberately not retried: it is cosmetic, and on any failure it falls back
-to a template immediately.
+**Agent 2:** chose the *Cybersecurity*, *Information Technology*, *Software* and *Technology* industries, then narrowed the list down:
+`500 companies → 213 in Riyadh → 92 in a matching industry → 20 scored → top 5`
 
-The test suite disables the limiter in `conftest.py`, so it never sleeps.
+| Company | Fit score | Why it was chosen (shortened) | Agent 3 |
+|---|---|---|---|
+| solutions by stc | 0.94 | An ICT provider focused on cybersecurity and managed services; needs training for its own staff and could offer it to clients | No email on file: flagged for manual research |
+| Elm Company | 0.92 | A government and enterprise technology company that handles sensitive systems | No email on file: flagged for manual research |
+| Smart Holdings 39 *(synthetic)* | 0.90 | A B2B IT systems provider whose employees handle sensitive systems | No email on file: flagged for manual research |
+| Ejada Systems | 0.88 | An IT services company that manages sensitive systems | Draft written |
+| MIS | 0.86 | An IT systems integrator whose staff need security awareness | Draft written |
 
-## Run
+**Agent 3:** this is the draft for Ejada Systems:
+
+> **Subject:** Cybersecurity awareness for Ejada Systems
+>
+> Dear Ejada Systems team,
+>
+> As an IT services company delivering digital transformation and technology solutions, Ejada Systems works across environments where employees may handle sensitive systems and information. Maintaining strong security practices therefore depends not only on technology, but also on employee awareness.
+>
+> CyberAware helps organizations train employees on cybersecurity awareness, phishing risks, and security best practices. It could support Ejada Systems in giving its teams practical guidance for recognizing phishing attempts and following safer day-to-day security practices.
+>
+> Would a brief 15–20 minute call be useful to explore whether CyberAware is relevant to your employee awareness needs?
+>
+> Best regards,<br/>
+> Ghadah<br/>
+> Silah AI<br/>
+> ghadah@silah.example<br/>
+> +966500000000
+
+Every fact in the email comes from the inputs: the company's description in the dataset (*"IT services company delivering digital transformation and technology solutions"*), and the product description. The three companies without an email address show the human-in-the-loop part of the system: they were flagged for research instead of being skipped silently.
+
+## Key Features
+
+- **Explainable ranking:** every company's score is broken down into its parts, and the full audit trail, including rejected companies and the reason they were cut, is saved to a log file.
+- **Asks instead of guessing:** a description that is too vague to say who buys the product returns a clarifying question.
+- **Grounded emails:** Agent 3 follows a "No evidence, no claim" rule. No invented numbers, clients or results, and no claims of previous contact.
+- **Human approval before sending:** a pipeline run only writes drafts. Each send needs an explicit approval, a draft can't be sent twice, and each decision is logged with the reviewer's name and the time.
+- **Automatic draft check:** flags drafts that claim previous contact, leave out the sender's name, contain unfilled placeholders, or are too short.
+- **Bounded cost:** AI scoring is capped at 20 companies per run, and all three agents share one rate limit, with automatic retry on temporary API errors.
+- **Prompt-injection defenses:** company and product text is marked as untrusted data in the prompts of Agents 2 and 3, and Agent 2 also removes instruction-like phrases before scoring.
+- **Safe failures:** one failed company never stops the run. It is flagged for human review and the rest continue.
+
+## Tech Stack
+
+| Part | Technology |
+|---|---|
+| Language | Python |
+| Agents and prompts | LangChain (`langchain-openai`, `langchain-core`) |
+| AI: buyer profile, industry inference, scoring, emails | OpenAI API (model `gpt-5.6-luna`) |
+| Semantic similarity, runs locally | sentence-transformers (model `all-MiniLM-L6-v2`) |
+| Data validation | Pydantic |
+| Retry and backoff | tenacity |
+| Sending email | smtplib (Gmail, Outlook, Yahoo, iCloud) |
+| Optional storage | Supabase (`database.py`, not used by the pipeline) |
+| Tests | pytest |
+
+## Requirements
+
+- **Python 3.13** (the version it is developed and tested on)
+- **An OpenAI API key**
+- **About 2 GB of disk space** for the dependencies (mostly PyTorch) and the local embedding model, which is downloaded automatically the first time
+- **To send email (optional):** a Gmail account with a 16-character [App Password](https://myaccount.google.com/apppasswords)
+
+## Installation & Setup
+
+**1. Get the code**
 
 ```bash
+git clone https://github.com/ghadahHameed/silah-multi-agent-SDA.git
+cd silah-multi-agent-SDA
+```
+
+**2. Create a virtual environment and install the dependencies**
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+# source .venv/bin/activate     # macOS / Linux
 pip install -r requirements.txt
-pytest test_agent2_scoring.py test_approval.py test_error_handling.py \
-       test_orchestrator.py test_ratelimit.py test_review_package.py -q   # 207 tests, offline, no key
-python demo_pipeline_run.py                              # live end-to-end (~27 API calls)
-python demo_full_pipeline.py                             # live, interactive: review, approve, really send
-python test_agent.py                                     # Agent 1's own live checks
-python demo_agent2_run.py                                # Agent 2 alone, interactive
-python test_outreach.py                                  # Agent 3's own live checks (drafts only)
 ```
 
-## Error handling
+**3. Set up the environment variables:** copy `.env.example` to `.env` and put your key in it (see the next section).
 
-Covered by `test_error_handling.py`:
-
-- **Prospect CSV.** A missing file, a directory in its place, a non-UTF-8 file or an unparseable
-  CSV raises `prospect_loader.ProspectDataError` naming the path and the cause, never a raw
-  `FileNotFoundError` / `UnicodeDecodeError`. A few bad rows (no `company_id` / `company_name`,
-  non-numeric revenue) are skipped or defaulted with a warning, not fatal.
-- **Agent 1** drops any industry the model returns that is outside its own taxonomy (logged).
-- **Agent 3** turns one failed draft into a `REVIEW` record instead of failing the batch, and
-  `orchestrator.run_outreach` catches anything Agent 3 could not, so the other companies still
-  get drafted.
-- **Sending** gives a specific message per SMTP failure — see
-  [README_agent3.md](README_agent3.md#smtp-errors).
-
-## Review, approval and sending
-
-A pipeline run never sends (rule 4; `test_pipeline_never_sends_and_never_prompts`). There are
-three ways to send afterwards, and only the interactive demo uses the review package, the
-approval checkpoint and the audit log described below:
-
-| Path | Approval | Audit log |
-|---|---|---|
-| `python demo_full_pipeline.py` | review package, then `approval.create_approval_checkpoint` / `resume_after_approval` per draft | `approval_audit_log.jsonl` |
-| `python send_outreach.py result.json ...` | you pick drafts on the command line | none |
-| `orchestrator.run_outreach(result, dry_run=False, ...)` | Agent 3's `approve` callback | none |
-
-**Review package** (`review_package.py`, `test_review_package.py`). Before the first approval
-prompt, the demo prints every shortlisted company (1–5) as one block, ordered by `fit_score`
-descending, and writes it to `review_package.md` and `review_package.json` (both gitignored).
-Each record carries the company, match level, fit score, contact, `selection_reason` and the
-draft. A company with no address gets `"No contact information available — manual research
-required"` as its contact, and in place of the draft a note that scales with `match_level`
-(*high-fit* / *moderate-fit* / *low-fit*). `selection_reason` is Agent 2's `reason` rewritten
-as formal prose by one short LLM call; if that call fails, or just echoes its input, a
-deterministic template is used instead, so the field is never empty and never the raw reason.
-
-**Approval checkpoint and audit trail** (`approval.py`, `test_approval.py`). Each draft becomes
-a checkpoint in `awaiting_approval`; `resume_after_approval` is the only code that reaches the
-send call, and only on approval. A rejected checkpoint never sends, and a checkpoint that has
-already been decided cannot be re-approved or re-sent (the attempt is logged as
-`duplicate_resume_ignored`). The final `status` is `executed` only when the send reported
-delivery; a send that returns `False` or raises ends as `execution_failed`. Each finished
-checkpoint — reviewer, timestamps, content check, outcome — is appended as one line to
-`approval_audit_log.jsonl` (gitignored).
-
-**Content check.** `approval.evaluate_draft` flags prior-contact or already-sent language
-(*"as discussed"*, *"has been sent"*, …), a draft that does not name the sender, and a body
-under 50 characters. It is advisory: `format_content_warning` prints the issues above the
-draft and the reviewer still decides.
-
-### Sending a draft with `send_outreach.py`
-
-To mail a draft after reading it, save the run's result to JSON
-and use `send_outreach.py`, which sends the exact text that was drafted (no regeneration, no
-new API call):
+**4. Run the demo**
 
 ```bash
-python send_outreach.py result.json                      # list the drafts
-python send_outreach.py result.json --company SA-001     # send one
-python send_outreach.py result.json --all                # send every draft
+python demo_full_pipeline.py
 ```
 
-It needs `SILAH_SMTP_SENDER_EMAIL` and `SILAH_SMTP_APP_PASSWORD` in `.env` and **refuses to
-run without them**. That refusal is deliberate: `outreach_agent.send_actual_email` falls back
-to a simulation mode that reports success without sending, which is fine for its own manual
-test but would be misleading here. SMTP failures (refused login, refused recipient, unreachable
-server) are reported by name; see [README_agent3.md](README_agent3.md#smtp-errors).
+> The first run takes longer, because the embedding model is downloaded and loaded the first time.
+
+## Environment Variables
+
+Put them in a `.env` file in the project root. `.env` is listed in `.gitignore`, so it is never uploaded. **Never share your key or commit it.**
+
+| Variable | Required | Description |
+|---|---|---|
+| `SILAH_OPENAI_API_KEY` | Yes | Your OpenAI API key, used by all three agents |
+| `OPENAI_MODEL` | No | The model to use. Default: `gpt-5.6-luna` |
+| `SILAH_SMTP_SENDER_EMAIL` | To send | The Gmail account that sends the emails |
+| `SILAH_SMTP_APP_PASSWORD` | To send | That account's App Password (not the account password) |
+| `DEMO_RECIPIENT_EMAIL_OVERRIDE` | No | Where the demo sends approved emails. Default: the sending account itself |
+| `SILAH_MAX_REQUESTS_PER_MINUTE` | No | Shared API budget for the three agents. Default: 60 |
+
+```
+SILAH_OPENAI_API_KEY=your-openai-api-key-here
+```
+
+> **Windows:** if `SILAH_OPENAI_API_KEY` is also set in Windows' own environment variables, that value is used instead of the one in `.env`.
+
+## How to Use
+
+1. Run `python demo_full_pipeline.py`.
+2. Enter your name (recorded with each approval), the product name and description, the sender details, the city (Riyadh, Jeddah or Dammam), and how many companies you want (1–5).
+3. Wait about a minute while the three agents run.
+4. Read the shortlist and the review package: each company with its score, why it was chosen, and its draft. The package is also saved to `review_package.md`.
+5. Approve or reject each draft. In the demo, approved emails go to your own inbox (or `DEMO_RECIPIENT_EMAIL_OVERRIDE`), **never to the companies in the dataset**.
+
+To review drafts and send them separately, see [docs/architecture.md](docs/architecture.md#sending-a-draft-with-send_outreachpy).
+
+## Testing
+
+The project includes **224 automated tests**. All of them run offline, without an API key, and none of them sends email. They cover:
+
+- Agent 2's scoring, filtering, ranking and edge cases.
+- The orchestration between the three agents, and the rule that a pipeline run never sends.
+- The quality of Agent 3's inputs, and that it never reports an email as sent when it wasn't.
+- The approval checkpoint, the audit log and the automatic draft check.
+- The review package.
+- Error handling: missing or broken data files, API failures, SMTP failures.
+- The shared rate limiter.
+
+**Test distribution:**
+
+| File | Tests |
+|---|---|
+| `test_agent2_scoring.py` | 96 |
+| `test_orchestrator.py` | 29 |
+| `test_approval.py` | 27 |
+| `test_review_package.py` | 24 |
+| `test_error_handling.py` | 19 |
+| `test_agent3_quality.py` | 17 |
+| `test_ratelimit.py` | 12 |
+| **Total** | **224** |
+
+### Running the tests
+
+```bash
+pytest -q
+```
+
+`test_agent.py` and `test_outreach.py` are manual scripts that call the real API (`python test_agent.py`). They are not part of the automated suite.
+
+## Project Structure
+
+```
+product_agent.py         # Agent 1: buyer profile and industries
+qualification_agent.py   # Agent 2: entry point
+scoring.py               # Agent 2: filtering, scoring and ranking
+scoring_config.py        # Agent 2: weights, thresholds and model settings
+industry_lookup.py       # Agent 2: industry taxonomy and related industries
+prospect_loader.py       # loads the company dataset
+outreach_agent.py        # Agent 3: drafting emails and sending over SMTP
+orchestrator.py          # connects the three agents
+approval.py              # approval checkpoint, audit log, draft check
+review_package.py        # the review package shown before approval
+send_outreach.py         # sends drafts you have already reviewed
+ratelimit.py             # rate limit shared by the three agents
+database.py              # optional Supabase storage (not used by the pipeline)
+demo_full_pipeline.py    # interactive demo: run, review, approve, send
+demo_pipeline_run.py     # non-interactive end-to-end run
+demo_agent2_run.py       # Agent 2 on its own
+diagnose_embeddings.py   # diagnostic for the embedding step
+silah_data.csv           # the dataset: 500 companies (constructed, based on ~100 real ones)
+test_*.py                # tests
+docs/                    # detailed documentation and PDFs
+```
+
+## Documentation
+
+- [Architecture and orchestration](docs/architecture.md): how the agents connect, the configuration, rate limiting and error handling
+- [Agent 1](docs/agent1.md), [Agent 2](docs/agent2.md), [Agent 3](docs/agent3.md): each agent in detail
+- [Running the demo](docs/demo.md)
+- [Project brief](docs/project-brief.md): design decisions, the bugs that shaped the system, and the numbers
+- [Project overview (PDF)](docs/Silah_Project_Overview.pdf) and [system architecture (PDF)](docs/system_architecture.pdf)
+
+## Known Limitations
+
+- The dataset is a constructed CSV of 500 companies in Riyadh, Jeddah and Dammam. We built about 100 rows from real Saudi companies, and generated the rest based on those 100 rows, to test the system at scale. There is no live company search or data enrichment, and the contact details have not been verified.
+- Each company's description is one line, which limits how specific an email can be.
+- The industry relationships used for matching are curated by hand for this taxonomy, and would need extending for a new market.
+- No CRM integration, reply tracking or follow-up emails. The system stops at the first email.
+- Sending works best with Gmail. Microsoft is turning off basic SMTP login for personal Outlook/Hotmail accounts.
+- Company and product text is sent to the OpenAI API. Don't use it with confidential data.

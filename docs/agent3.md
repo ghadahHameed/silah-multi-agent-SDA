@@ -107,7 +107,7 @@ plain message, not a traceback, when the result file is missing, is not valid JS
 a pipeline result object.
 
 The approval checkpoint, the content check on drafts (`approval.evaluate_draft`) and the review
-package are described in [README.md](README.md#review-approval-and-sending).
+package are described in [README.md](architecture.md#review-approval-and-sending).
 
 ## Sending: `send_actual_email`
 

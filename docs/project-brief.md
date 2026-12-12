@@ -287,7 +287,7 @@ three-cybersecurity-firms detail lands the fit-versus-size argument on one scree
 | Companies with an email on file | 278 of 500 |
 | Fit score formula | 0.30 industry + 0.30 revenue + 0.40 description |
 | API calls per full run | ~27, capped at 21 for scoring regardless of dataset size |
-| Automated tests | 156, all offline, no API key required |
+| Automated tests | 224, all offline, no API key required |
 | Python modules | 15 production, 6 test |
 | Lines of Python | ~7,500 |
 | Models | `gpt-5.6-luna` for judgment, `all-MiniLM-L6-v2` locally for embeddings |
@@ -311,7 +311,7 @@ least interesting framing and every team does it. Better:
 5. **The demo.** The live run: five IT companies, no banks, and three cybersecurity
    specialists back in the scored set that the old revenue gate would have thrown out.
 6. **What makes it trustworthy.** 21-call cost ceiling, full audit trail, injection defenses,
-   drafts-never-sends, 156 tests.
+   drafts-never-sends, 224 tests.
 7. **Close on the thesis.** Anyone can generate emails. The value is in being able to defend
    the list you generated them for.
 
