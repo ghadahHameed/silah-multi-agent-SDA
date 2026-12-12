@@ -7,7 +7,7 @@ connects them. Each agent is documented in its own file:
 - [README_agent2.md](README_agent2.md) — Agent 2, Qualification & Prioritization (`qualification_agent.py`, `scoring.py`)
 - [README_agent3.md](README_agent3.md) — Agent 3, Outreach (`outreach_agent.py`, `send_outreach.py`)
 
-`DataBsase.py` (Agent 1's Supabase persistence helpers) is here too. Nothing in the pipeline
+`database.py` (Agent 1's Supabase persistence helpers) is here too. Nothing in the pipeline
 imports it and it needs its own `SUPABASE_URL` / `SUPABASE_KEY`, so it is optional.
 
 ## Pipeline
@@ -91,7 +91,7 @@ One `.env` in the project root, read by all three agents (see `.env.example`):
 SILAH_OPENAI_API_KEY=sk-...      # required by all three agents
 OPENAI_MODEL=gpt-5.6-luna        # Agents 1 and 3 read this; Agent 2 uses scoring_config.OPENAI_MODEL (same value)
 # OPENAI_BASE_URL=               # optional custom endpoint (the OpenAI SDK's own variable name)
-# SUPABASE_URL= / SUPABASE_KEY=  # only for DataBsase.py, not used by the pipeline
+# SUPABASE_URL= / SUPABASE_KEY=  # only for database.py, not used by the pipeline
 ```
 
 `OPENAI_MODEL` here must match `scoring_config.OPENAI_MODEL`; the orchestrator logs a warning
