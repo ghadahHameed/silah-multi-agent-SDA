@@ -8,3 +8,6 @@ __pycache__/
 .DS_Store
 agent2_scores_log.jsonl
 .pytest_cache/
+review_package.md
+review_package.json
+approval_audit_log.jsonl

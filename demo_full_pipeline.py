@@ -26,18 +26,38 @@ production entry points call: ``orchestrator.run_pipeline`` (Agent 1 ->
 credential check and its ``send_actual_email`` for delivery. No
 mocks, no fakes, real API calls.
 
+Two things wrap around that flow without changing it. Every drafted email is
+run through ``approval.evaluate_draft`` before it is shown, and anything it
+flags is printed above the draft as a warning — it never blocks a send, the
+reviewer still decides. And every decision goes through an approval
+checkpoint (``approval.create_approval_checkpoint`` /
+``resume_after_approval``), which is what actually calls the send function,
+so a rejection cannot reach it and an approval cannot run twice. The finished
+checkpoint of each company, with the reviewer's name and a timestamped trail,
+is appended to ``approval_audit_log.jsonl``.
+
 Run with:  python demo_full_pipeline.py
 """
 
 import logging
 import os
 import sys
+import textwrap
 
 from dotenv import load_dotenv
 
 import send_outreach
-from orchestrator import contact_email, run_pipeline
+from approval import (
+    DEFAULT_AUDIT_LOG_PATH,
+    append_audit_entry,
+    create_approval_checkpoint,
+    format_content_warning,
+    new_run_id,
+    resume_after_approval,
+)
+from orchestrator import run_pipeline
 from qualification_agent import DEFAULT_LOG_PATH, DEFAULT_PROSPECTS_CSV
+from review_package import print_review_package
 
 load_dotenv()
 
@@ -100,7 +120,13 @@ def ask_yes(prompt: str) -> bool:
     return input(f"{prompt} (y/n): ").strip().lower() in ("y", "yes")
 
 
-def collect_inputs() -> dict:
+def collect_inputs() -> tuple:
+    """(pipeline answers, reviewer name). The reviewer is asked once, first.
+
+    It is not a pipeline input: it is the name recorded against every
+    approval and rejection in this run's audit log, so it is collected here
+    and kept out of the dict that goes to ``run_pipeline``.
+    """
     print("=" * 72)
     print("SILAH - full pipeline demo")
     print("=" * 72)
@@ -112,6 +138,10 @@ def collect_inputs() -> dict:
     else:
         print("  the sending account itself, so this run mails you")
     print()
+    reviewer = ask("Your name (for the approval log)")
+    print(f"  Every decision in this run will be recorded against {reviewer} "
+          f"in {DEFAULT_AUDIT_LOG_PATH}.")
+    print()
     return {
         "product_name": ask("Product name"),
         "product_description": ask("Product description"),
@@ -121,7 +151,7 @@ def collect_inputs() -> dict:
         "sender_phone": ask("Sender phone number"),
         "preferred_city": ask_city(),
         "requested_company_count": ask_top_n(),
-    }
+    }, reviewer
 
 
 # --------------------------------------------------------------------------- #
@@ -181,60 +211,91 @@ def print_qualification(result: dict) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def review_and_send(result: dict) -> tuple:
-    """Show each draft, ask per draft, send the approved ones. Returns (sent, skipped)."""
-    drafts = result["outreach"]
-    companies = {c["company_id"]: c for c in result["companies"]}
+def review_and_send(records: list, reviewer: str) -> tuple:
+    """Show each draft, ask per draft, send the approved ones. Returns (sent, skipped).
 
+    Runs off the review package's records, so the drafts are shown here in
+    the same order and with the same text the reviewer has just read as a
+    block, including the content-check warning.
+
+    No send happens in this function. Each draft becomes an approval
+    checkpoint, the y/n answer goes to ``resume_after_approval``, and that is
+    the only thing that can reach the send call. Whatever it decides, the
+    finished checkpoint is appended to the audit log before the next company.
+    """
     # Checked once, before anything is shown, so the demo cannot get all the way
     # to an approval prompt and only then discover it cannot send. credentials()
     # exits with its own message naming exactly what is missing from .env.
     sender, password = send_outreach.credentials()
 
+    def send(draft: dict) -> bool:
+        # send_outreach.py's own sending function, reached through that module
+        # so this demo and the production send path are provably the same
+        # code. The recipient is DEMO_RECIPIENT_EMAIL, never the company's:
+        # this is the one line that decides where the mail goes, and it does
+        # not consult the dataset at all.
+        return send_outreach.send_actual_email(
+            sender, password, draft["to_email"], draft["email_subject"], draft["email_body"]
+        )
+
+    run_id = new_run_id()
     sent = skipped = 0
-    for index, draft in enumerate(drafts, start=1):
-        company = companies.get(draft["company_id"], {})
-        real_address = contact_email(company)
-
+    for index, record in enumerate(records, start=1):
         print()
-        print(f"=== DRAFT {index} of {len(drafts)} ===")
-        print(f"Company: {draft['company_name']}")
-        print(f"To (real company contact on file): {real_address or 'no contact on file'}")
+        print(f"=== DRAFT {index} of {len(records)} ===")
+        print(f"Company: {record['company_name']}")
+        print(f"To (real company contact on file): {record['contact_email']}")
 
-        if not draft.get("email_body"):
+        if not record["draft_email"]:
             # Agent 3 writes nothing when there is no address to write to; it
-            # flags the company for contact research instead. Nothing to send.
-            print(f"No draft written: {draft['status_reason']}")
+            # flags the company for contact research instead. Nothing to send,
+            # and no checkpoint: there is no pending action to approve.
+            print(textwrap.fill(record["draft_note"], width=72))
             print(RULE)
             skipped += 1
             continue
 
         print(f">>> DEMO MODE: this draft will actually be sent to {DEMO_RECIPIENT_EMAIL} instead <<<")
-        print(f"Subject: {draft['email_subject']}")
+        warning = format_content_warning(record.get("content_check"))
+        if warning:
+            print(warning)
+        print(f"Subject: {record['draft_email']['subject']}")
         print("Body:")
-        print(draft["email_body"])
+        print(record["draft_email"]["body"])
         print(RULE)
 
-        if not ask_yes(f"Send this draft to {DEMO_RECIPIENT_EMAIL}?"):
-            print("Skipped.")
-            skipped += 1
-            continue
-
-        # send_outreach.py's own sending function, reached through that module so
-        # this demo and the production send path are provably the same code.
-        # The recipient is DEMO_RECIPIENT_EMAIL, never real_address: this is the
-        # one line that decides where the mail goes, and it does not consult the
-        # dataset at all.
-        delivered = send_outreach.send_actual_email(
-            sender, password, DEMO_RECIPIENT_EMAIL, draft["email_subject"], draft["email_body"]
+        checkpoint = create_approval_checkpoint(
+            record["company_name"],
+            {
+                "company_id": record["company_id"],
+                "company_name": record["company_name"],
+                "email_subject": record["draft_email"]["subject"],
+                "email_body": record["draft_email"]["body"],
+                # Where it is really going, and the address it would have gone
+                # to outside demo mode. Both, so the log is not misread later.
+                "to_email": DEMO_RECIPIENT_EMAIL,
+                "company_contact_on_file": record["contact_email"],
+            },
+            evaluation=record.get("content_check"),
+            run_id=run_id,
         )
-        if delivered:
-            print(f"Sent to {DEMO_RECIPIENT_EMAIL}.")
+
+        approved = ask_yes(f"Send this draft to {DEMO_RECIPIENT_EMAIL}?")
+        checkpoint = resume_after_approval(checkpoint, approved, reviewer, send=send)
+        append_audit_entry(checkpoint)
+
+        if checkpoint["status"] == "executed":
+            print(f"Sent to {DEMO_RECIPIENT_EMAIL}. Approval by {reviewer} recorded.")
             sent += 1
+        elif checkpoint["status"] == "rejected":
+            print(f"Skipped. Rejection by {reviewer} recorded.")
+            skipped += 1
         else:
-            print("Not sent: see the SMTP error above.")
+            print("Not sent: see the SMTP error above. The attempt is recorded.")
             skipped += 1
 
+    print()
+    print(f"Approval trail for this run ({run_id}) appended to {DEFAULT_AUDIT_LOG_PATH}.")
     return sent, skipped
 
 
@@ -257,7 +318,7 @@ def main() -> None:
         print("SILAH_SMTP_APP_PASSWORD, because it is the account that sends.")
         sys.exit(1)
 
-    answers = collect_inputs()
+    answers, reviewer = collect_inputs()
 
     print()
     print("Running the pipeline. This makes real API calls and takes a minute...")
@@ -272,12 +333,19 @@ def main() -> None:
 
     print_qualification(result)
 
+    # The whole shortlist as one block -- contact, reasoning and draft per
+    # company -- before a single approval prompt, so the reviewer judges the
+    # package as a whole rather than one draft at a time.
+    print()
+    records = print_review_package(result, write=True)
+
     print()
     print("=" * 72)
-    print(f"REVIEW - {len(result['outreach'])} draft(s). Nothing has been sent yet.")
+    print(f"REVIEW - {len(records)} company/companies. Nothing has been sent yet.")
     print(f"Every approved draft goes to {DEMO_RECIPIENT_EMAIL}, not to the company.")
+    print(f"Approving as: {reviewer}")
     print("=" * 72)
-    sent, skipped = review_and_send(result)
+    sent, skipped = review_and_send(records, reviewer)
 
     print()
     print("=" * 72)

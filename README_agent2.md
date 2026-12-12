@@ -1,7 +1,8 @@
 # Agent 2 — Qualification & Prioritization Agent
 
-Agent 2 takes a list of candidate companies — already filtered by city by **Agent 1**
-— computes a fit score for each one, and returns the top-N ranked highest to lowest.
+Agent 2 takes a list of candidate companies, optionally cuts them to one city
+(`target_location` — in the pipeline, Agent 1's `preferred_city`), computes a fit score for
+each one, and returns the top-N ranked highest to lowest.
 **Agent 3** (Outreach) consumes this ranked output to write personalized emails.
 
 Only the **product description** is required as input. The target industries and a
@@ -12,7 +13,7 @@ one-sentence buyer profile are inferred from it automatically.
 ```
 Product Input + Prospect Data
         ↓
-Agent 1: Product Understanding + city filter
+Agent 1: Product Understanding
         ↓
 Agent 2: Qualification & Prioritization (Scoring)   ← this component
         ↓
@@ -134,7 +135,7 @@ relation (0.25); a strong industry match with weaker revenue is not automaticall
 weaker industry match with stronger revenue, because industry_score is compared first. The gate
 threshold lives in `scoring_config.PREFILTER_MIN_INDUSTRY_SCORE`. If Step 0's
 call *failed* (`"llm_failed"`), Step 2 is skipped rather than cutting every company — the log and
-each reasoning trace say so — and Steps 3–4 still apply. If the call succeeded but inferred
+each reasoning trace say so — and Step 3 still applies. If the call succeeded but inferred
 nothing (`"llm_empty"`), the gates do not run at all: see *needs_clarification* under Step 0.
 
 `industry_score`, `revenue_score`, `revenue_tier`, `revenue_sar`, `embedding_similarity` (raw
@@ -144,8 +145,8 @@ no API call), `embedding_score` (that cosine on the fixed scale `sim ≤ 0.20 �
 (`0.30 × industry + 0.30 × revenue + 0.40 × embedding`) are still recorded for every company,
 including the ones cut. `pre_filter_score` is **audit-only** — it does not decide the
 shortlist. `embedding_score` feeds `pre_filter_score`, the Step 3 tie-breaker (after industry_score), and the
-Stage 2 fallback if the LLM call fails. `pre_filter_cut` names the gate that cut a company: `industry`, `revenue`, `rank`
-(passed both gates, outside the top 20) or `null` (shortlisted). The reasoning trace says
+Stage 2 fallback if the LLM call fails. `pre_filter_cut` names what cut a company: `industry`
+(failed the Step 2 gate), `rank` (passed the gates, outside the top 20) or `null` (shortlisted). The reasoning trace says
 which text the embedding was compared against.
 
 ### Fuzzy industry matching
@@ -203,10 +204,10 @@ is reused as `description_score`, tagged `description_score_source: "embedding_f
 rather than `"llm"`, and `fit_score` is still computed with the same formula. An API
 outage degrades one score; it never drops a company or aborts the run.
 
-Location is **not** part of the equation — it is a hard filter, not a score. Agent 1 applies
-it before companies reach Agent 2; when the input has not been city-filtered yet (the
-interactive demo, or a raw CSV), pass `target_location` to `rank_prospects` /
-`qualify_prospects` and it is applied as Step 1, before any scoring: only companies whose
+Location is **not** part of the equation — it is a hard filter, not a score. Agent 1 does not
+filter companies; it only records the preferred city, which the orchestrator passes to Agent 2
+as `target_location`. Pass `target_location` to `rank_prospects` / `qualify_prospects` (as the
+pipeline and the interactive demo do) and it is applied as Step 1, before any scoring: only companies whose
 `location` equals it (case-insensitive, whitespace-trimmed) are scored, the rest are logged with
 `stage: "location-filtered"` and never reach the industry / revenue / embedding terms or
 the LLM.
@@ -237,7 +238,7 @@ company_id, company_name, industry, location, business_description, website, ema
 | `scoring.py` | Step 0 (ICP inference, one call per run), Stage 1 (`score_industry`, `score_revenue`, `calculate_pre_filter_score`), Stage 2 (`score_description_llm`, `calculate_fit_score`), prompt sanitiser, LLM caches, `rank_prospects`, `build_handoff` / `match_level` (the Agent-3 contract), `select_prospect`, `summarize_funnel`, input validation, debug trace |
 | `industry_lookup.py` | Industry adjacency table (`KNOWN_INDUSTRIES`), alias table, and the graded fuzzy matcher (`industry_similarity`) |
 | `scoring_config.py` | Tunable weights / thresholds / model, prefilter size, concurrency (edit here, not in `scoring.py`) |
-| `prospect_loader.py` | CSV loading into plain dicts, malformed-row handling |
+| `prospect_loader.py` | CSV loading into plain dicts, malformed-row handling, `ProspectDataError` for an unreadable file |
 | `silah_data.csv` | Prospect dataset (default source of truth) |
 | `demo_agent2_run.py` | Interactive demo — pick a target city (Step 1 hard filter), type a product, choose how many scored companies to hand to Agent 3 (1–5, default 3; separate from the 20-company scoring cap), see the inferred industries, the buyer profile, a per-stage funnel count and the real selected / rejected / pre-filtered output, or a plain no-match message when nothing survives the gates; the TOP-N section prints the exact JSON Agent 3 receives |
 | `diagnose_embeddings.py` | Standalone check that the embedding path is real, normalised and numerically correct, with labelled pairs and the real-dataset spread |
@@ -358,14 +359,14 @@ wraps it as shown above). Each entry has **exactly these six fields** and nothin
 }
 ```
 
-`company_id`, `industry_score`, `revenue_score`, `embedding_score`, `description_score`,
+`industry_score`, `revenue_score`, `embedding_score`, `description_score`,
 `pre_filter_score` and the full `reasoning` trace are deliberately **not** in this list: they
 stay in `evaluation_log` and the JSONL file for developers. `scoring.build_handoff` builds each
 entry; `scoring.match_level` does the banding.
 
 `evaluation_log` covers every company: `stage` is `"scored"` (full
 pipeline), `"pre-filtered"` (cut before the LLM step — the components and audit-only
-`pre_filter_score` recorded, `pre_filter_cut` names the gate (`industry`, `revenue` or `rank`),
+`pre_filter_score` recorded, `pre_filter_cut` names the cut (`industry` or `rank`),
 `description_score` / `fit_score` are `null`), `"location-filtered"`
 (excluded by the optional `target_location` hard filter before any scoring — every score is
 `null`), `"not-evaluated"` (the run stopped at Step 0 with no target industries — every score
@@ -423,6 +424,11 @@ buyer profile was available, the embedding line reads `vs product description` i
   Stage 2 is skipped (no LLM scoring call), `qualify_prospects` returns `status: "no_matches"`
   with a `reason` and `funnel_summary`, and the log is written as usual. An expected outcome,
   not an error.
+- A prospect CSV that cannot be read at all — missing, a directory, not UTF-8, or not
+  parseable as CSV — raises `prospect_loader.ProspectDataError` naming the path and the cause,
+  rather than a raw `FileNotFoundError` / `UnicodeDecodeError`. `qualify_prospects` does not
+  catch it; the caller sees that one named error. Individual bad rows are still skipped with a
+  warning (tested in `test_error_handling.py`).
 - `rank_prospects` keeps scoring the rest of the batch even if individual companies fail
   validation or scoring. Failures land in `evaluation_log` with `stage: "skipped"` and a
   single-line reason (`skipped: ...` / `scoring error: ...`) instead of aborting the run.
